@@ -1,0 +1,6 @@
+# local-only, never commit
+data/
+node_modules/
+.env
+*.log
+.DS_Store

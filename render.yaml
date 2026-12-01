@@ -1,0 +1,35 @@
+# Render Blueprint: Render dashboard -> New -> Blueprint -> pick this repo.
+services:
+  - type: web
+    name: print-hub
+    runtime: node
+    plan: starter            # persistent disks need a paid plan; "free" loses data on every restart
+    region: oregon           # or: ohio, virginia, frankfurt, singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATA_DIR
+        value: /var/data     # must match the disk mountPath below
+      - key: TRUST_PROXY
+        value: "1"
+      - key: ADMIN_PASSWORD
+        sync: false          # Render asks you for this during setup; never stored in GitHub
+      # --- Dev-request alerts (Admin -> Dev Requests). Set at least one channel; both is fine. ---
+      - key: DEV_NOTIFY_EMAIL
+        sync: false          # your email (comma-separate several). Needs RESEND_API_KEY too.
+      - key: RESEND_API_KEY
+        sync: false          # free key from resend.com
+      - key: MAIL_FROM
+        sync: false          # optional: e.g. Print Hub <hub@yourdomain.com> (needs a domain verified in Resend)
+      - key: DEV_WEBHOOK_URL
+        sync: false          # optional: Slack / Discord / ntfy.sh / Teams incoming-webhook URL
+      - key: PUBLIC_URL
+        sync: false          # optional: your live address, e.g. https://print-hub.onrender.com
+    disk:
+      name: print-hub-data
+      mountPath: /var/data
+      sizeGB: 1

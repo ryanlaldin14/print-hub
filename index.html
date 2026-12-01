@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Print Hub</title>
+  <meta name="description" content="Browse the 3D print library, request a print in a compatible size, filament and color, or submit your own design for review.">
+  <meta name="theme-color" content="#050b18">
+  <link rel="icon" type="image/png" href="icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Print Hub">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=Saira+Condensed:wght@600;700;800&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="banners"></div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#library" aria-label="Print Hub home">
+        <img src="usaf-symbol-white.png" alt="">
+        <span class="brand-text">
+          <span class="brand-name" data-bind="siteName">PRINT HUB</span>
+          <span class="brand-tag" data-bind="tagline">Taco Belly Printing // Flight Line Support</span>
+        </span>
+      </a>
+      <button class="nav-toggle" id="navToggle" aria-label="Menu" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <nav class="nav" id="nav">
+        <a href="#library" data-route="library">Library</a>
+        <a href="#custom" data-route="custom">Submit Design</a>
+        <a href="#track" data-route="track">Track</a>
+        <a href="#fleet" data-route="fleet">Fleet</a>
+        <a href="#admin" data-route="admin" class="nav-admin">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          Admin <span class="count-badge hidden" id="pendingBadge"></span>
+        </a>
+        <button type="button" class="nav-install hidden" id="installBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
+          Install App
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="app">
+    <div class="boot"><div class="spin"></div>ESTABLISHING UPLINK…</div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <img src="badge.png" alt="">
+        <div>
+          <b data-bind="siteName">PRINT HUB</b>
+          <div data-bind="unitName"></div>
+        </div>
+      </div>
+      <div class="disclaimer" data-bind="disclaimer"></div>
+      <div class="mono dim" id="modeLabel"></div>
+    </div>
+  </footer>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script src="seed.js"></script>
+  <script src="core.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

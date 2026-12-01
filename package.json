@@ -1,0 +1,14 @@
+{
+  "name": "print-hub",
+  "version": "1.0.0",
+  "description": "3D print library, request and review hub with an Air Force theme.",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED"
+}
