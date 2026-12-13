@@ -119,12 +119,12 @@
   };
   DemoBackend.prototype.catalog = async function () {
     var d = this.db;
-    return clone({ settings: d.settings, library: d.library, printers: d.printers.map(Core.publicPrinter), materials: d.materials, reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) });
+    return clone({ settings: d.settings, library: d.library, printers: d.printers.map(Core.publicPrinter), materials: d.materials.map(Core.publicMaterial), reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) });
   };
   DemoBackend.prototype.adminCatalog = async function () {
     this._admin();
     var d = this.db;
-    return clone(Object.assign({ settings: d.settings, library: d.library, printers: d.printers, materials: d.materials, reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) }, Core.adminStockView(d)));
+    return clone(Object.assign({ settings: d.settings, library: d.library, printers: d.printers, materials: d.materials, brands: d.brands, products: d.products, reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) }, Core.adminStockView(d)));
   };
   DemoBackend.prototype.stockOp = async function (payload) {
     this._admin();
@@ -192,9 +192,25 @@
   };
   DemoBackend.prototype.saveItem = async function (col, item) {
     this._admin();
-    if (['library', 'printers', 'materials'].indexOf(col) === -1) throw new Error('Unknown collection');
-    var list = this.db[col], it = clone(item);
-    if (!it.id) it.id = uid(col === 'library' ? 'lib' : col === 'printers' ? 'prn' : 'mat');
+    if (['library', 'printers', 'materials', 'brands', 'products'].indexOf(col) === -1) throw new Error('Unknown collection');
+    var it = clone(item);
+    if (col === 'brands' || col === 'products') {
+      it.name = String(it.name || '').trim().slice(0, 80);
+      if (!it.name) throw new Error('A name is required.');
+      if (col === 'brands') {
+        it.website = String(it.website || '').trim().slice(0, 200);
+        if (it.website && !/^https?:\/\//i.test(it.website)) it.website = 'https://' + it.website;
+        if (it.website && !/^https?:\/\/[^\s]+\.[^\s]+$/i.test(it.website)) throw new Error('Enter a valid website address.');
+      } else {
+        it.variant = String(it.variant || 'Basic').trim().slice(0, 40) || 'Basic';
+        if (!(this.db.brands || []).some(function (b) { return b.id === it.brandId; })) throw new Error('Unknown brand.');
+        if (!this.db.materials.some(function (x) { return x.id === it.materialId; })) throw new Error('Unknown filament.');
+      }
+    }
+    this.db[col] = this.db[col] || [];
+    var list = this.db[col];
+    if (col === 'materials') (it.colors || []).forEach(function (c) { if (c && !c.id) c.id = Core.newEntryId(); });
+    if (!it.id) it.id = uid(col === 'library' ? 'lib' : col === 'printers' ? 'prn' : col === 'brands' ? 'brd' : col === 'products' ? 'prd' : 'mat');
     if (col === 'library' && !it.createdAt) it.createdAt = Date.now();
     if (col === 'printers') it.camera = Core.cleanCamera(it.camera);
     var i = list.findIndex(function (x) { return x.id === it.id; });
@@ -203,7 +219,8 @@
   };
   DemoBackend.prototype.deleteItem = async function (col, id) {
     this._admin();
-    this.db[col] = this.db[col].filter(function (x) { return x.id !== id; });
+    this.db[col] = (this.db[col] || []).filter(function (x) { return x.id !== id; });
+    if (col === 'brands') this.db.products = (this.db.products || []).filter(function (x) { return x.brandId !== id; });
     if (col === 'materials') this.db.printers.forEach(function (p) { p.materials = (p.materials || []).filter(function (m) { return m !== id; }); });
     this._save();
   };
@@ -237,7 +254,7 @@
       try { await FileDB.put(ids[i], base64ToBlob(emb[ids[i]].data, emb[ids[i]].type)); } catch (e) { /* skip */ }
     }
     var auth = this.db.auth;
-    this.db = { version: obj.version || 1, settings: obj.settings || this.db.settings, library: obj.library, printers: obj.printers, materials: obj.materials, requests: obj.requests || [], files: obj.files || {}, auth: auth,
+    this.db = { version: obj.version || 1, settings: obj.settings || this.db.settings, library: obj.library, printers: obj.printers, materials: obj.materials, brands: Array.isArray(obj.brands) ? obj.brands : undefined, products: Array.isArray(obj.products) ? obj.products : undefined, requests: obj.requests || [], files: obj.files || {}, auth: auth,
       stockOrders: obj.stockOrders || [], stockLog: obj.stockLog || [], devTickets: this.db.devTickets || [] };
     Core.migrate(this.db, window.PRINTHUB_SEED);
     this._save();
@@ -2619,50 +2636,191 @@
   }
 
   /* ================= FILAMENT ================= */
-  function stockChip(mt, i, withMat) {
-    var cl = mt.colors[i], reserved = A.cat.reserved || {};
-    var g = Core.colorGrams(cl), avail = Core.availableGrams(mt, cl, reserved), res = reserved[Core.stockKey(mt.id, cl)] || 0;
-    return h('button', { class: 'stock-chip', type: 'button', title: 'Adjust ' + mt.name + ' ' + cl.name + ' stock', onclick: function () { adjustStock(mt, i); } },
-      h('i', { class: 'sw', style: { background: cl.hex } }), (withMat ? mt.name + ' ' : '') + cl.name, PH.spoolGauge(avail),
-      h('span', { class: 'amt ' + PH.stockTone(avail) }, g == null ? (cl.inStock ? 'not tracked' : 'out') : g <= 0 ? 'out' : Core.fmtGrams(g) + (res ? ' · ' + Core.fmtGrams(res) + ' reserved' : '')));
+  var UNKNOWN_BRAND = '[Unknown brand]';
+  var VARIANT_HINTS = ['Basic', 'Matte', 'Silk', 'Silk+', 'Pro', 'High Speed', 'Metal', 'Marble', 'Glow', 'Wood', 'Translucent', 'CF', 'GF'];
+  function byName(a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0; }
+  function brandOf(id) { return (A.cat.brands || []).filter(function (b) { return b.id === id; })[0] || null; }
+  function productOf(id) { return (A.cat.products || []).filter(function (p) { return p.id === id; })[0] || null; }
+  function entryTitle(e) {
+    var b = brandOf(e.brandId), p = productOf(e.productId);
+    return b ? b.name + (p ? ' ' + p.name : '') : UNKNOWN_BRAND;
   }
+  function entryLive(e) { var g = Core.colorGrams(e); return g === null ? !!e.inStock : g > 0; }
+  /* one page per material; CF-type variants live on their base material's page */
+  function pageMats() { return A.cat.materials.filter(function (m) { return !m.baseId || !A.cat.materials.some(function (x) { return x.id === m.baseId; }); }); }
+  function baseOf(mat) { return (mat.baseId && A.cat.materials.filter(function (x) { return x.id === mat.baseId; })[0]) || mat; }
+  function pageItems(base) {
+    var out = [];
+    [base].concat(A.cat.materials.filter(function (m) { return m.baseId === base.id; })).forEach(function (m) {
+      (m.colors || []).forEach(function (e) { out.push({ mat: m, entry: e, variant: m === base ? (e.variant || 'Basic') : (m.variantName || m.name) }); });
+    });
+    return out;
+  }
+  function variantOrder(a, b) { if (a === 'Basic') return -1; if (b === 'Basic') return 1; return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0; }
+  function totalGrams(items) { var t = 0, tr = false; items.forEach(function (x) { var g = Core.colorGrams(x.entry); if (g !== null) { t += g; tr = true; } }); return tr ? t : null; }
+  function openMatPage(id) { A.matPage = id; A.matTab = null; drawTab(); window.scrollTo(0, 0); }
+
   function tabFilament(box) {
+    var base = A.matPage ? pageMats().filter(function (m) { return m.id === A.matPage; })[0] : null;
+    if (!base) A.matPage = null;
+    if (base) return materialPage(box, base);
+
     var low = PH.lowLevel(), reserved = A.cat.reserved || {}, lows = [];
-    A.cat.materials.forEach(function (mt) { (mt.colors || []).forEach(function (cl, i) {
-      var g = Core.availableGrams(mt, cl, reserved); if (g !== null && g < low) lows.push(stockChip(mt, i, true));
-    }); });
+    A.cat.materials.forEach(function (mt) {
+      Core.colorGroups(mt).forEach(function (cl) {
+        var g = Core.availableGrams(mt, cl, reserved), onHand = Core.colorGrams(cl);
+        if (g === null || !(onHand > 0) || g >= low) return;
+        var res = reserved[Core.stockKey(mt.id, cl)] || 0;
+        lows.push(h('button', { class: 'stock-chip', type: 'button', title: 'Open ' + baseOf(mt).name, onclick: function () { openMatPage(baseOf(mt).id); } },
+          h('i', { class: 'sw', style: { background: cl.hex } }), mt.name + ' ' + cl.name, PH.spoolGauge(g),
+          h('span', { class: 'amt ' + PH.stockTone(g) }, g <= 0 ? 'all reserved' : Core.fmtGrams(g) + (res ? ' · ' + Core.fmtGrams(res) + ' reserved' : ''))));
+      });
+    });
     box.appendChild(h('div', { class: 'spread', style: { marginBottom: '18px' } },
-      h('p', { class: 'muted', style: { margin: 0, maxWidth: '62ch' } }, 'Grams on hand for every spool color. Click a color to correct it. Requests reserve filament when submitted; finished prints subtract what was used; orders add it when they arrive.'),
+      h('p', { class: 'muted', style: { margin: 0, maxWidth: '62ch' } }, 'One page per material, with a tab for each kind you have in stock. Requests reserve filament when submitted; finished prints subtract what was used; orders add it when they arrive.'),
       h('div', { class: 'row' },
         h('button', { class: 'btn btn--sm', onclick: function () { logOrder(); } }, icon('plus'), 'Log order'),
         h('button', { class: 'btn btn--sm', onclick: function () { pasteEmail(); } }, icon('file'), 'Paste order email'),
         h('a', { class: 'btn btn--sm btn--hud', href: '#labels' }, 'Print QR labels'),
-        h('button', { class: 'btn btn--primary btn--sm', onclick: function () { editMaterial(null); } }, icon('plus'), 'Add filament'))));
+        h('button', { class: 'btn btn--primary btn--sm', onclick: function () { entryModal(null, null); } }, icon('plus'), 'Add filament'))));
     if (lows.length) box.appendChild(h('div', { class: 'stock-alert' }, h('b', null, 'Low stock (under ' + Core.fmtGrams(low) + ')'), h('div', null, lows)));
     ordersPanel(box);
-    A.cat.materials.forEach(function (mt) {
+    pageMats().forEach(function (mt) {
+      var items = pageItems(mt), live = items.filter(function (x) { return entryLive(x.entry); }), tot = totalGrams(live);
+      var vars = []; live.forEach(function (x) { if (vars.indexOf(x.variant) === -1) vars.push(x.variant); }); vars.sort(variantOrder);
       var flags = [];
       if (mt.enclosure) flags.push('Enclosure'); if (mt.abrasive) flags.push('Abrasive'); if (mt.flexible) flags.push('Flexible');
       var runners = A.cat.printers.filter(function (p) { return Core.runs(p, mt); }).length;
-      var onHand = 0, tracked = false;
-      (mt.colors || []).forEach(function (c) { var g = Core.colorGrams(c); if (g !== null) { onHand += g; tracked = true; } });
-      box.appendChild(h('div', { class: 'list-row', style: { alignItems: 'flex-start' } },
-        h('div', { style: { width: '130px', flex: 'none' } }, h('div', { class: 'mat-name', style: { fontSize: '20px' } }, mt.name), h('div', { class: 'mono dim', style: { fontSize: '11.5px' } }, mt.nozzleTemp + '° / ' + mt.bedTemp + '°'),
-          tracked ? h('div', { class: 'mat-total', style: { fontSize: '12px' } }, Core.fmtGrams(onHand) + ' on hand') : null,
+      box.appendChild(h('button', { class: 'list-row mat-card', type: 'button', onclick: function () { openMatPage(mt.id); } },
+        h('div', { style: { width: '130px', flex: 'none' } }, h('div', { class: 'mat-name', style: { fontSize: '20px' } }, mt.name),
+          h('div', { class: 'mono dim', style: { fontSize: '11.5px' } }, mt.nozzleTemp + '° / ' + mt.bedTemp + '°'),
+          tot !== null ? h('div', { class: 'mat-total', style: { fontSize: '12px' } }, Core.fmtGrams(tot) + ' on hand') : null,
           flags.length ? h('div', { class: 'flags' }, flags.map(function (x) { return h('span', { class: 'flag' }, x); })) : null),
         h('div', { class: 'grow' },
-          h('div', null, (mt.colors || []).map(function (cl, i) { return stockChip(mt, i); })),
-          h('div', { class: 'mono dim', style: { fontSize: '11.5px', marginTop: '6px' } }, runners + ' active printer(s) run this')),
-        h('button', { class: 'btn btn--sm', onclick: function () { editMaterial(mt); } }, icon('edit'), 'Edit')));
+          h('div', { class: 'mono', style: { fontSize: '12.5px' } }, vars.length ? vars.join(' · ') : 'Nothing in stock'),
+          h('div', { class: 'mono dim', style: { fontSize: '11.5px', marginTop: '6px' } }, live.length + ' color' + (live.length === 1 ? '' : 's') + ' in stock · ' + runners + ' active printer(s) run this')),
+        h('span', { class: 'mono dim' }, 'Open ›')));
     });
+    box.appendChild(h('div', { style: { marginTop: '12px' } }, h('button', { class: 'btn btn--sm', onclick: function () { editMaterial(null); } }, icon('plus'), 'New material type')));
+    brandsPanel(box);
   }
+
+  function materialPage(box, base) {
+    var items = pageItems(base);
+    var live = items.filter(function (x) { return entryLive(x.entry); });
+    var used = items.filter(function (x) { return !entryLive(x.entry); });
+    var variants = []; live.forEach(function (x) { if (variants.indexOf(x.variant) === -1) variants.push(x.variant); }); variants.sort(variantOrder);
+    var tab = A.matTab;
+    if (tab !== '__used' && variants.indexOf(tab) === -1) tab = variants[0] || (used.length ? '__used' : null);
+    A.matTab = tab;
+
+    box.appendChild(h('div', { class: 'crumbs mono' },
+      h('button', { class: 'linkish', type: 'button', onclick: function () { A.matPage = null; A.matTab = null; drawTab(); } }, 'Filament'),
+      h('span', { class: 'dim' }, '  ›  '), base.name));
+    var flags = [];
+    if (base.enclosure) flags.push('Enclosure'); if (base.abrasive) flags.push('Abrasive'); if (base.flexible) flags.push('Flexible');
+    box.appendChild(h('div', { class: 'spread', style: { margin: '10px 0 18px' } },
+      h('div', null, h('div', { class: 'mat-name', style: { fontSize: '32px' } }, base.name),
+        flags.length ? h('div', { class: 'flags' }, flags.map(function (x) { return h('span', { class: 'flag' }, x); })) : null),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn btn--sm', onclick: function () { editMaterial(base); } }, icon('edit'), 'Edit material'),
+        h('button', { class: 'btn btn--primary btn--sm', onclick: function () { entryModal(base, null); } }, icon('plus'), 'Add filament'))));
+
+    var tabs = h('div', { class: 'tabs', role: 'tablist' });
+    variants.forEach(function (v) {
+      tabs.appendChild(h('button', { type: 'button', role: 'tab', class: tab === v ? 'on' : '', onclick: function () { A.matTab = v; drawTab(); } }, v));
+    });
+    tabs.appendChild(h('span', { style: { flex: 1 } }));
+    tabs.appendChild(h('button', { type: 'button', role: 'tab', class: tab === '__used' ? 'on' : '', onclick: function () { A.matTab = '__used'; drawTab(); } },
+      'Colors used before' + (used.length ? ' (' + used.length + ')' : '')));
+    box.appendChild(tabs);
+
+    var list = tab === '__used' ? used : live.filter(function (x) { return x.variant === tab; });
+    list.sort(function (a, b) { return entryTitle(a.entry).toLowerCase() < entryTitle(b.entry).toLowerCase() ? -1 : entryTitle(a.entry).toLowerCase() > entryTitle(b.entry).toLowerCase() ? 1 : a.entry.name.toLowerCase() < b.entry.name.toLowerCase() ? -1 : 1; });
+    if (!list.length) {
+      box.appendChild(h('p', { class: 'hint' }, tab === '__used'
+        ? 'Colors that run out wait here. Add a spool to bring one back.'
+        : 'Nothing in stock yet. Use “Add filament” to log your first spool.'));
+    }
+    list.forEach(function (x) { box.appendChild(entryRow(base, x)); });
+    if (tab && tab !== '__used' && list.length) {
+      var tot = totalGrams(list);
+      box.appendChild(h('div', { class: 'mono dim', style: { fontSize: '12px', marginTop: '14px', textTransform: 'uppercase', letterSpacing: '0.08em' } },
+        list.length + ' color' + (list.length === 1 ? '' : 's') + (tot !== null ? ' · ' + Core.fmtGrams(tot) + ' in stock' : '')));
+    }
+    var runners = A.cat.printers.filter(function (p) { return Core.runs(p, base); }).length;
+    box.appendChild(h('div', { class: 'mono dim', style: { fontSize: '11.5px', marginTop: '10px' } }, runners + ' active printer(s) run ' + base.name));
+  }
+  function entryRow(base, x) {
+    var e = x.entry, g = Core.colorGrams(e), low = g !== null && g > 0 && g < PH.lowLevel();
+    var reserved = (A.cat.reserved || {})[Core.stockKey(x.mat.id, e)] || 0;
+    var amt = g === null ? (e.inStock ? 'not tracked' : 'out') : g <= 0 ? '0 g' : Core.fmtGrams(g) + (low ? ' · LOW' : '');
+    return h('button', { class: 'entry-row', type: 'button', title: 'Edit ' + entryTitle(e) + ' ' + e.name, onclick: function () { entryModal(base, x); } },
+      h('i', { class: 'sw big', style: { background: e.hex } }),
+      h('span', { class: 'grow' }, entryTitle(e), h('span', { class: 'dim' }, ' · ' + e.name),
+        reserved ? h('span', { class: 'mono dim', style: { fontSize: '11.5px', marginLeft: '8px' } }, Core.fmtGrams(reserved) + ' reserved (all ' + x.mat.name + ' ' + e.name + ')') : null),
+      PH.spoolGauge(g),
+      h('span', { class: 'amt mono ' + PH.stockTone(g) }, amt));
+  }
+
+  /* ---------- brands ---------- */
+  function brandUse(id) {
+    var n = 0;
+    A.cat.materials.forEach(function (m) { (m.colors || []).forEach(function (c) { if (c.brandId === id) n++; }); });
+    return n;
+  }
+  function brandsPanel(box) {
+    var brands = (A.cat.brands || []).slice().sort(byName);
+    var unknown = 0; A.cat.materials.forEach(function (m) { (m.colors || []).forEach(function (c) { if (!c.brandId) unknown++; }); });
+    var panel = h('div', { class: 'panel pad stack', style: { marginTop: '22px' } });
+    panel.appendChild(h('div', { class: 'spread' }, h('h4', { style: { margin: 0 } }, 'Brands'),
+      h('button', { class: 'btn btn--sm', onclick: function () { brandModal(null); } }, icon('plus'), 'Add brand')));
+    if (unknown) panel.appendChild(h('p', { class: 'hint', style: { margin: 0 } }, unknown + ' stock entr' + (unknown === 1 ? 'y is' : 'ies are') + ' filed under ' + UNKNOWN_BRAND + '. Open one on its material page to pick its brand and product.'));
+    panel.appendChild(h('div', null, brands.map(function (b) {
+      var n = brandUse(b.id);
+      return h('button', { class: 'stock-chip', type: 'button', title: 'Edit ' + b.name, onclick: function () { brandModal(b); } }, b.name, n ? h('span', { class: 'amt dim' }, n) : null);
+    })));
+    box.appendChild(panel);
+  }
+  function brandModal(orig) {
+    var b = orig ? clone(orig) : { id: '', name: '', website: '' };
+    var m = modal({ title: orig ? 'Edit brand' : 'Add brand', eyebrow: 'Filament', size: 'sm', foot: true });
+    var name = h('input', { type: 'text', maxlength: 60, value: b.name, placeholder: 'e.g. Bambu Lab' });
+    var site = h('input', { type: 'text', maxlength: 200, value: b.website || '', placeholder: 'https://…' });
+    var err = h('div', { class: 'form-error hidden' });
+    m.body.appendChild(h('div', { class: 'stack' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'Name'), name), h('label', { class: 'f' }, h('span', null, 'Website'), site), err));
+    if (orig) {
+      var used = brandUse(orig.id), prods = (A.cat.products || []).filter(function (p) { return p.brandId === orig.id; }).length;
+      m.foot.appendChild(h('button', { class: 'btn btn--danger', style: { marginRight: 'auto' }, disabled: used > 0, title: used ? 'Still used by ' + used + ' stock entr' + (used === 1 ? 'y' : 'ies') : '', onclick: async function () {
+        if (!(await confirmBox('Delete ' + orig.name + (prods ? ' and its ' + prods + ' product(s)' : '') + '?', 'Delete', true))) return;
+        try { await store().deleteItem('brands', orig.id); await reload(); m.close(); drawTab(); toast('Brand deleted.'); } catch (e) { toast(e.message, true); }
+      } }, icon('trash'), 'Delete'));
+    }
+    m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
+    m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
+      err.classList.add('hidden');
+      var nm = name.value.trim();
+      if (!nm) { err.textContent = 'Enter the brand name.'; err.classList.remove('hidden'); return; }
+      if ((A.cat.brands || []).some(function (x) { return x.id !== b.id && x.name.toLowerCase() === nm.toLowerCase(); })) { err.textContent = 'That brand already exists.'; err.classList.remove('hidden'); return; }
+      b.name = nm; b.website = site.value.trim();
+      if (!b.id) b.id = uniqueBrandId(nm);
+      try { await store().saveItem('brands', b); await reload(); m.close(); drawTab(); toast('Brand saved.'); } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
+    } }, 'Save brand'));
+    setTimeout(function () { name.focus(); }, 60);
+  }
+  function uniqueBrandId(name) {
+    var base = slug(name) || 'brand', id = base, n = 2;
+    while ((A.cat.brands || []).some(function (x) { return x.id === id; })) id = base + '-' + n++;
+    return id;
+  }
+
   /* ---------- filament orders ---------- */
   function matOptions(selected) { return A.cat.materials.map(function (mt) { return h('option', { value: mt.id, selected: mt.id === selected }, mt.name); }); }
   function colorSelect(matSel, selected) {
     var cs = h('select', { 'aria-label': 'Color' });
     function fill() {
       clear(cs); var mt = A.cat.materials.filter(function (x) { return x.id === matSel.value; })[0];
-      (mt ? mt.colors : []).forEach(function (c) { cs.appendChild(h('option', { value: c.name, selected: c.name === selected }, c.name)); });
+      (mt ? Core.colorGroups(mt) : []).forEach(function (c) { cs.appendChild(h('option', { value: c.name, selected: c.name === selected }, c.name)); });
     }
     matSel.addEventListener('change', fill); fill();
     return cs;
@@ -2769,36 +2927,167 @@
     m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: function () { run(false); } }, 'Apply'));
   }
 
-  function adjustStock(mt, i) {
-    var cl = mt.colors[i], reserved = A.cat.reserved || {};
-    var g0 = Core.colorGrams(cl), res = reserved[Core.stockKey(mt.id, cl)] || 0;
-    var m = modal({ title: mt.name + ' — ' + cl.name, eyebrow: 'Adjust stock', size: 'sm', foot: true });
-    var input = h('input', { type: 'number', min: 0, step: 1, value: g0 == null ? '' : g0, placeholder: 'grams on hand', 'aria-label': 'Grams on hand' });
-    function add(d) { input.value = Math.max(0, Math.round((parseFloat(input.value) || 0) + d)); }
-    m.body.appendChild(h('div', { class: 'stack' },
-      h('div', { class: 'row' }, h('span', { class: 'color-dot', style: { background: cl.hex, width: '22px', height: '22px' } }),
-        h('span', { class: 'mono muted' }, g0 == null ? 'Not tracked yet' : Core.fmtGrams(g0) + ' on hand' + (res ? ' · ' + Core.fmtGrams(res) + ' reserved by queued prints' : ''))),
-      h('label', { class: 'f' }, h('span', null, 'Grams on hand'), input),
-      h('div', { class: 'row' },
-        h('button', { class: 'btn btn--sm btn--green', type: 'button', onclick: function () { add(1000); } }, '+1 kg spool'),
-        h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { add(250); } }, '+250 g'),
-        h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { add(-100); } }, '−100 g'),
-        h('button', { class: 'btn btn--sm btn--danger', type: 'button', onclick: function () { input.value = 0; } }, 'Empty')),
-      h('p', { class: 'hint', style: { margin: 0 } }, 'For an exact figure, weigh the spool and subtract the empty spool (most 1 kg spools weigh about 200–250 g empty).')));
+  /* ---------- add / edit one stock entry: Brand → Product → Color & amount ---------- */
+  function entryModal(base0, orig) {
+    var edit = !!orig, e0 = orig ? orig.entry : null;
+    var pages = pageMats();
+    if (!pages.length) { toast('Add a material type first.', true); return; }
+    var st = { base: base0 || pages[0] };
+    var m = modal({ title: edit ? 'Edit filament' : 'Add filament', eyebrow: 'Filament', size: 'md', foot: true });
+    function hexOk(x) { return /^#[0-9a-f]{6}$/i.test(x || '') ? x : '#888888'; }
+
+    // material (only when adding from the overview)
+    var matSel = h('select', { 'aria-label': 'Material' }, pages.map(function (mt) { return h('option', { value: mt.id }, mt.name); }));
+    matSel.value = st.base.id;
+
+    // 1 · brand
+    var brandSel = h('select', { 'aria-label': 'Brand' });
+    var nbName = h('input', { type: 'text', maxlength: 60, placeholder: 'Brand name' });
+    var nbSite = h('input', { type: 'text', maxlength: 200, placeholder: 'https://…' });
+    var nbBox = h('div', { class: 'grid-2 hidden' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'New brand'), nbName), h('label', { class: 'f' }, h('span', null, 'Website'), nbSite));
+    function fillBrands(sel) {
+      clear(brandSel);
+      brandSel.appendChild(h('option', { value: '' }, edit ? UNKNOWN_BRAND : 'Choose a brand…'));
+      (A.cat.brands || []).slice().sort(byName).forEach(function (b) { brandSel.appendChild(h('option', { value: b.id }, b.name)); });
+      brandSel.appendChild(h('option', { value: '__new' }, '+ Add brand…'));
+      brandSel.value = sel || '';
+    }
+
+    // 2 · product
+    var prodSel = h('select', { 'aria-label': 'Product' });
+    var npName = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. PLA Matte' });
+    var npVar = h('input', { type: 'text', maxlength: 40, list: 'variant-hints', value: 'Basic', placeholder: 'Basic, Matte, Silk+, CF…' });
+    var npBox = h('div', { class: 'grid-2 hidden' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'New product'), npName), h('label', { class: 'f' }, h('span', null, 'Variant tab'), npVar));
+    var note = h('div', { class: 'hint', style: { marginTop: '8px' } });
+    var hints = h('datalist', { id: 'variant-hints' }, VARIANT_HINTS.map(function (v) { return h('option', { value: v }); }));
+    function fillProducts(sel) {
+      clear(prodSel);
+      var bid = brandSel.value, real = bid && bid !== '__new';
+      prodSel.appendChild(h('option', { value: '' }, real ? (edit ? '(no product chosen)' : 'Choose a product…') : bid === '__new' ? 'Add the new brand’s product below' : 'Choose a brand first'));
+      if (real) (A.cat.products || []).filter(function (p) { return p.brandId === bid && p.materialId === st.base.id; }).sort(byName)
+        .forEach(function (p) { prodSel.appendChild(h('option', { value: p.id }, p.name + (p.variant && p.variant !== 'Basic' ? ' · ' + p.variant : ''))); });
+      if (bid) prodSel.appendChild(h('option', { value: '__new' }, '+ New product…'));
+      prodSel.value = bid === '__new' ? '__new' : (sel || '');
+      prodSel.disabled = !bid || bid === '__new';
+      refresh();
+    }
+    function chosenVariant() {
+      if (prodSel.value === '__new') return npVar.value.trim() || 'Basic';
+      var p = productOf(prodSel.value); return p ? (p.variant || 'Basic') : null;
+    }
+    function refresh() {
+      nbBox.classList.toggle('hidden', brandSel.value !== '__new');
+      npBox.classList.toggle('hidden', prodSel.value !== '__new');
+      var v = chosenVariant();
+      note.textContent = v ? 'This goes in the “' + v + '” tab on the ' + st.base.name + ' page.' : (edit && prodSel.value === '' && brandSel.value ? '' : 'The product sets which tab it appears under.');
+    }
+
+    // 3 · color & amount
+    var cName = h('input', { type: 'text', maxlength: 40, value: e0 ? e0.name : '', placeholder: 'e.g. Charcoal' });
+    var cPick = h('input', { type: 'color', value: hexOk(e0 && e0.hex), 'aria-label': 'Color' });
+    var cHex = h('input', { type: 'text', maxlength: 7, class: 'mono', value: hexOk(e0 && e0.hex), 'aria-label': 'Hex color', style: { width: '96px' } });
+    cPick.addEventListener('input', function () { cHex.value = cPick.value.toUpperCase(); });
+    cHex.addEventListener('input', function () { if (/^#[0-9a-f]{6}$/i.test(cHex.value)) cPick.value = cHex.value; });
+    var spools = h('input', { type: 'number', min: 1, max: 50, step: 1, value: 1, 'aria-label': 'Spools', style: { width: '84px' } });
+    var size = h('select', { 'aria-label': 'Spool size', style: { width: 'auto' } }, [250, 500, 750, 1000, 2000, 3000].map(function (g) { return h('option', { value: g, selected: g === 1000 }, Core.fmtGrams(g)); }));
+    size.value = '1000';
+    var total = h('span', { class: 'mono' });
+    function showTotal() { total.textContent = '= ' + Core.fmtGrams((parseInt(spools.value, 10) || 0) * parseInt(size.value, 10)); }
+    spools.addEventListener('input', showTotal); size.addEventListener('change', showTotal); showTotal();
+    var g0 = e0 ? Core.colorGrams(e0) : null;
+    var gramsIn = h('input', { type: 'number', min: 0, step: 1, value: g0 == null ? '' : g0, placeholder: 'not tracked', 'aria-label': 'Grams on hand', style: { width: '120px' } });
+    function bump(d) { gramsIn.value = Math.max(0, Math.round((parseFloat(gramsIn.value) || 0) + d)); }
+    var amount = edit
+      ? h('div', { class: 'stack' },
+          h('div', { class: 'row' }, h('label', { class: 'f' }, h('span', null, 'Grams on hand'), gramsIn),
+            h('button', { class: 'btn btn--sm btn--green', type: 'button', onclick: function () { bump(1000); } }, '+1 kg spool'),
+            h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { bump(-100); } }, '−100 g'),
+            h('button', { class: 'btn btn--sm btn--danger', type: 'button', onclick: function () { gramsIn.value = 0; } }, 'Empty')),
+          h('p', { class: 'hint', style: { margin: 0 } }, 'At 0 g it moves to “Colors used before”. Leave blank to stop tracking grams for this entry.'))
+      : h('div', { class: 'row' }, spools, h('span', { class: 'mono dim' }, 'spool(s) ×'), size, total);
+
+    var err = h('div', { class: 'form-error hidden' });
+    brandSel.addEventListener('change', function () { fillProducts(''); });
+    prodSel.addEventListener('change', refresh); npVar.addEventListener('input', refresh);
+    matSel.addEventListener('change', function () { st.base = pages.filter(function (x) { return x.id === matSel.value; })[0]; fillProducts(''); });
+
+    m.body.appendChild(h('div', { class: 'stack-lg' },
+      (!base0 && !edit) ? h('label', { class: 'f' }, h('span', null, 'Material'), matSel) : null,
+      h('div', { class: 'editor-section' }, h('h4', null, '1 · Brand'), h('div', { class: 'stack' }, brandSel, nbBox)),
+      h('div', { class: 'editor-section' }, h('h4', null, '2 · Product'), h('div', { class: 'stack' }, prodSel, npBox), note),
+      h('div', { class: 'editor-section' }, h('h4', null, '3 · Color & amount'),
+        h('div', { class: 'stack' }, h('div', { class: 'row' }, cPick, h('div', { style: { flex: 1, minWidth: '140px' } }, cName), cHex), amount)),
+      hints, err));
+    fillBrands(e0 ? e0.brandId || '' : '');
+    fillProducts(e0 ? e0.productId || '' : '');
+    if (!edit && !base0 && pages.length > 1) matSel.focus(); else setTimeout(function () { (edit ? cName : brandSel).focus(); }, 60);
+
+    if (edit) m.foot.appendChild(h('button', { class: 'btn btn--danger', style: { marginRight: 'auto' }, onclick: async function () {
+      if (!(await confirmBox('Remove ' + entryTitle(e0) + ' · ' + e0.name + ' from stock?', 'Remove', true))) return;
+      try {
+        var t = clone(orig.mat); t.colors = t.colors.filter(function (c) { return c.id !== e0.id; });
+        await store().saveItem('materials', t); await reload(); m.close(); drawTab(); toast('Removed.');
+      } catch (e) { toast(e.message, true); }
+    } }, icon('trash'), 'Remove'));
     m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
     m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
-      var v = parseFloat(input.value);
-      if (!(v >= 0)) { toast('Enter the grams on hand (0 or more).', true); return; }
-      var c2 = clone(mt); c2.colors[i].grams = Math.round(v); c2.colors[i].inStock = v > 0;
-      try { await store().saveItem('materials', c2); await reload(); m.close(); drawTab(); toast(mt.name + ' ' + cl.name + ': ' + Core.fmtGrams(v) + ' on hand.'); } catch (e) { toast(e.message, true); }
-    } }, 'Save stock'));
-    setTimeout(function () { input.focus(); input.select(); }, 60);
+      err.classList.add('hidden');
+      var errs = [], name = cName.value.trim(), bid = brandSel.value, pid = prodSel.value, grams = null;
+      if (!name) errs.push('Enter the color name.');
+      var nbn = nbName.value.trim(), npn = npName.value.trim();
+      if (bid === '__new') {
+        if (!nbn) errs.push('Enter the new brand’s name.');
+        else if ((A.cat.brands || []).some(function (b) { return b.name.toLowerCase() === nbn.toLowerCase(); })) errs.push('That brand already exists. Pick it from the list.');
+      } else if (!bid && !edit) errs.push('Choose a brand.');
+      if (bid && pid === '__new') { if (!npn) errs.push('Enter the new product’s name.'); }
+      else if (bid && bid !== '__new' && !pid && !edit) errs.push('Choose a product.');
+      if (edit) {
+        var gv = String(gramsIn.value).trim();
+        if (gv !== '') { grams = Math.round(parseFloat(gv)); if (!(grams >= 0)) errs.push('Grams on hand must be 0 or more.'); }
+      } else {
+        var sp = parseInt(spools.value, 10);
+        if (!(sp >= 1)) errs.push('Enter how many spools.'); else grams = sp * parseInt(size.value, 10);
+      }
+      if (errs.length) { err.textContent = errs.join(' '); err.classList.remove('hidden'); return; }
+      try {
+        var brandId = bid === '__new' ? '' : bid;
+        if (bid === '__new') {
+          var nb = await store().saveItem('brands', { id: uniqueBrandId(nbn), name: nbn, website: nbSite.value.trim() }); brandId = nb.id;
+        }
+        var productId = '', variant = null;
+        if (brandId && pid === '__new') {
+          var np = await store().saveItem('products', { brandId: brandId, name: npn, materialId: st.base.id, variant: npVar.value.trim() || 'Basic' });
+          productId = np.id; variant = np.variant || 'Basic';
+        } else if (pid) { productId = pid; variant = (productOf(pid) || {}).variant || 'Basic'; }
+        var target = productId ? (Core.stockTarget(A.cat.materials, st.base.id, variant) || st.base) : (edit ? orig.mat : st.base);
+        var entry = { id: e0 ? e0.id : Core.newEntryId(), name: name, hex: /^#[0-9a-f]{6}$/i.test(cHex.value) ? cHex.value.toUpperCase() : '#888888', brandId: brandId, productId: productId };
+        if (e0 && e0.aliases) entry.aliases = e0.aliases;
+        if (target.id === st.base.id) entry.variant = variant || (e0 && e0.variant) || 'Basic';
+        if (grams === null) entry.inStock = true; else { entry.grams = grams; entry.inStock = grams > 0; }
+        var merged = false;
+        if (!edit) {
+          var t = clone(target);
+          var dup = t.colors.filter(function (c) { return (c.brandId || '') === brandId && (c.productId || '') === productId && Core.colorKey(c) === Core.colorKey(entry); })[0];
+          if (dup) { dup.grams = (Core.colorGrams(dup) || 0) + grams; dup.inStock = true; merged = true; } else t.colors.push(entry);
+          await store().saveItem('materials', t);
+        } else if (target.id === orig.mat.id) {
+          var t1 = clone(orig.mat); t1.colors = t1.colors.map(function (c) { return c.id === e0.id ? entry : c; });
+          await store().saveItem('materials', t1);
+        } else {
+          var o2 = clone(orig.mat); o2.colors = o2.colors.filter(function (c) { return c.id !== e0.id; });
+          var t2 = clone(target); t2.colors.push(entry);
+          await store().saveItem('materials', t2); await store().saveItem('materials', o2);
+        }
+        await reload(); m.close(); drawTab();
+        toast(edit ? 'Saved.' : merged ? 'Added to the existing ' + entryTitle(entry) + ' · ' + name + ' stock.' : entryTitle(entry) + ' · ' + name + ' added.');
+      } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
+    } }, edit ? 'Save' : 'Add to stock'));
   }
 
   function editMaterial(orig) {
-    var mt = orig ? clone(orig) : { id: '', name: '', fullName: '', description: '', density: 1.24, nozzleTemp: 210, bedTemp: 60, enclosure: false, abrasive: false, flexible: false, colors: [{ name: 'Black', hex: '#1C1C1E', inStock: true, grams: 1000 }] };
-    mt.colors.forEach(function (c) { c.gramsIn = Core.colorGrams(c) !== null ? String(c.grams) : (c.inStock ? '' : '0'); });
-    var m = modal({ title: orig ? 'Edit filament' : 'Add filament', eyebrow: 'Filament', size: 'md', foot: true });
+    var mt = orig ? clone(orig) : { id: '', name: '', fullName: '', description: '', density: 1.24, nozzleTemp: 210, bedTemp: 60, enclosure: false, abrasive: false, flexible: false, colors: [] };
+    var m = modal({ title: orig ? 'Edit material' : 'New material type', eyebrow: 'Filament', size: 'md', foot: true });
+    var others = A.cat.materials.filter(function (x) { return x.id !== mt.id && !x.baseId; });
     var f = {
       name: h('input', { type: 'text', value: mt.name, maxlength: 30, placeholder: 'e.g. PETG' }),
       fullName: h('input', { type: 'text', value: mt.fullName || '', maxlength: 80 }),
@@ -2806,25 +3095,11 @@
       description: h('textarea', { value: mt.description || '', maxlength: 400, placeholder: 'Shown to visitors when they select this filament' }),
       nozzle: h('input', { type: 'number', min: 0, value: mt.nozzleTemp }), bed: h('input', { type: 'number', min: 0, value: mt.bedTemp }),
       density: h('input', { type: 'number', min: 0.5, max: 3, step: 0.01, value: mt.density || 1.24 }),
-      enclosure: h('input', { type: 'checkbox', checked: !!mt.enclosure }), abrasive: h('input', { type: 'checkbox', checked: !!mt.abrasive }), flexible: h('input', { type: 'checkbox', checked: !!mt.flexible })
+      enclosure: h('input', { type: 'checkbox', checked: !!mt.enclosure }), abrasive: h('input', { type: 'checkbox', checked: !!mt.abrasive }), flexible: h('input', { type: 'checkbox', checked: !!mt.flexible }),
+      baseId: h('select', { 'aria-label': 'Variant of' }, h('option', { value: '' }, 'No, this is its own material page'), others.map(function (x) { return h('option', { value: x.id }, 'Yes, a tab on the ' + x.name + ' page'); })),
+      variantName: h('input', { type: 'text', value: mt.variantName || '', maxlength: 30, placeholder: 'e.g. CF' })
     };
-    var colorBox = h('div', { class: 'color-rows' });
-    function drawColors() {
-      clear(colorBox);
-      mt.colors.forEach(function (c, i) {
-        var pick = h('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(c.hex) ? c.hex : '#888888', 'aria-label': 'Color' });
-        var name = h('input', { type: 'text', value: c.name, placeholder: 'Color name', maxlength: 40 });
-        var hex = h('input', { type: 'text', value: c.hex, maxlength: 7, class: 'mono cr-hex' });
-        var grams = h('input', { type: 'number', min: 0, step: 1, value: c.gramsIn, placeholder: 'not tracked', class: 'mono', 'aria-label': 'Grams on hand' });
-        pick.addEventListener('input', function () { c.hex = pick.value.toUpperCase(); hex.value = c.hex; });
-        hex.addEventListener('input', function () { c.hex = hex.value; if (/^#[0-9a-f]{6}$/i.test(hex.value)) pick.value = hex.value; });
-        name.addEventListener('input', function () { c.name = name.value; });
-        grams.addEventListener('input', function () { c.gramsIn = grams.value; });
-        colorBox.appendChild(h('div', { class: 'color-row' }, pick, name, hex,
-          h('div', { class: 'grams-in cr-stock' }, grams, h('button', { class: 'btn btn--sm', type: 'button', title: 'Add a 1 kg spool', onclick: function () { grams.value = Math.round((parseFloat(grams.value) || 0) + 1000); c.gramsIn = grams.value; } }, '+1 kg')),
-          h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Remove color', onclick: function () { mt.colors.splice(i, 1); drawColors(); } }, icon('trash'))));
-      });
-    }
+    f.baseId.value = mt.baseId && others.some(function (x) { return x.id === mt.baseId; }) ? mt.baseId : '';
     var err = h('div', { class: 'form-error hidden' });
     m.body.appendChild(h('div', { class: 'stack-lg' },
       h('div', { class: 'grid-2' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'Short name'), f.name), h('label', { class: 'f' }, h('span', null, 'Full name'), f.fullName)),
@@ -2835,16 +3110,17 @@
           h('div', { class: 'grid-3' }, h('label', { class: 'f' }, h('span', null, 'Nozzle temp °C'), f.nozzle), h('label', { class: 'f' }, h('span', null, 'Bed temp °C'), f.bed), h('label', { class: 'f' }, h('span', null, 'Density g/cm³'), f.density)),
           h('div', { class: 'checks' }, h('label', { class: 'check' }, f.enclosure, 'Needs enclosure'), h('label', { class: 'check' }, f.abrasive, 'Abrasive (hardened nozzle)'), h('label', { class: 'check' }, f.flexible, 'Flexible (direct drive)')),
           h('p', { class: 'hint', style: { margin: 0 } }, 'Used by the printer editor\'s "Auto-select from specs" and its warnings.'))),
-      h('div', { class: 'editor-section' }, h('h4', null, 'Colors & grams on hand'), colorBox,
-        h('button', { class: 'btn btn--sm', type: 'button', style: { marginTop: '10px' }, onclick: function () { mt.colors.push({ name: '', hex: '#888888', inStock: true, gramsIn: '1000' }); drawColors(); } }, icon('plus'), 'Add color'),
-        h('p', { class: 'hint', style: { marginBottom: 0 } }, 'Leave grams blank to skip tracking for a color (it then counts as simply "in stock").')),
+      h('div', { class: 'editor-section' }, h('h4', null, 'Variant'),
+        h('div', { class: 'grid-2' }, h('label', { class: 'f' }, h('span', null, 'Is this a variant of another material?'), f.baseId), h('label', { class: 'f' }, h('span', null, 'Tab name'), f.variantName)),
+        h('p', { class: 'hint', style: { marginBottom: 0 } }, 'CF and GF filaments show as a tab on their base material\'s page. They stay a separate material for printers and requests, so hardened-nozzle rules still apply.')),
+      orig ? h('p', { class: 'hint', style: { margin: 0 } }, 'Colors and grams are managed on the material page with “Add filament”.') : null,
       err));
-    drawColors();
 
     if (orig) m.foot.appendChild(h('button', { class: 'btn btn--danger', style: { marginRight: 'auto' }, onclick: async function () {
       var used = A.cat.library.filter(function (i) { return (i.materials || []).indexOf(orig.id) !== -1; }).length;
-      if (!(await confirmBox('Delete ' + orig.name + '? It will be removed from every printer' + (used ? ' and is allowed on ' + used + ' library print(s)' : '') + '.', 'Delete', true))) return;
-      try { await store().deleteItem('materials', orig.id); await reload(); m.close(); drawTab(); toast('Filament deleted.'); } catch (e) { toast(e.message, true); }
+      var n = (orig.colors || []).length;
+      if (!(await confirmBox('Delete ' + orig.name + (n ? ' and its ' + n + ' stock entr' + (n === 1 ? 'y' : 'ies') : '') + '? It will be removed from every printer' + (used ? ' and is allowed on ' + used + ' library print(s)' : '') + '.', 'Delete', true))) return;
+      try { await store().deleteItem('materials', orig.id); await reload(); m.close(); A.matPage = null; drawTab(); toast('Material deleted.'); } catch (e) { toast(e.message, true); }
     } }, icon('trash'), 'Delete'));
     m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
     m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
@@ -2853,25 +3129,18 @@
       mt.aliases = f.aliases.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean).slice(0, 30);
       mt.nozzleTemp = num(f.nozzle.value); mt.bedTemp = num(f.bed.value); mt.density = num(f.density.value) || 1.24;
       mt.enclosure = f.enclosure.checked; mt.abrasive = f.abrasive.checked; mt.flexible = f.flexible.checked;
-      mt.colors = mt.colors.filter(function (c) { return c.name.trim(); }).map(function (c) {
-        var out = { name: c.name.trim(), hex: /^#[0-9a-f]{6}$/i.test(c.hex) ? c.hex.toUpperCase() : '#888888' };
-        var g = String(c.gramsIn == null ? '' : c.gramsIn).trim();
-        if (g === '') out.inStock = true; else { out.grams = Math.max(0, Math.round(num(g))); out.inStock = out.grams > 0; }
-        return out;
-      });
+      if (f.baseId.value) { mt.baseId = f.baseId.value; mt.variantName = f.variantName.value.trim(); } else { delete mt.baseId; delete mt.variantName; }
       var errs = [];
       if (!mt.name) errs.push('Name is required.');
-      if (!mt.colors.length) errs.push('Add at least one color.');
-      var names = mt.colors.map(function (c) { return c.name.toLowerCase(); });
-      if (names.some(function (n, i) { return names.indexOf(n) !== i; })) errs.push('Color names must be unique.');
+      if (mt.baseId && !mt.variantName) errs.push('Give the variant a tab name, e.g. CF.');
       if (errs.length) { err.textContent = errs.join(' '); err.classList.remove('hidden'); return; }
       var isNew = !mt.id;
       if (isNew) { var base = slug(mt.name), id = base, n = 2; while (A.cat.materials.some(function (x) { return x.id === id; })) id = base + n++; mt.id = id; }
       try {
         await store().saveItem('materials', mt); await reload(); m.close(); drawTab();
-        toast(isNew ? mt.name + ' added. Enable it on printers under Fleet and on prints under Library.' : 'Filament saved.');
+        toast(isNew ? mt.name + ' added. Use “Add filament” to log stock, then enable it on printers under Fleet and on prints under Library.' : 'Material saved.');
       } catch (e) { if (isNew) mt.id = ''; err.textContent = e.message; err.classList.remove('hidden'); }
-    } }, 'Save filament'));
+    } }, 'Save material'));
   }
 
   /* ================= AUTOMATION ================= */

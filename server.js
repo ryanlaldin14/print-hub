@@ -121,7 +121,7 @@ function readJson(req, limit) {
 }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
 function publicCatalog() {
-  return { settings: db.settings, library: db.library, printers: db.printers.map(Core.publicPrinter), materials: db.materials, reserved: Core.computeReserved(db), onOrder: Core.onOrderMap(db) };
+  return { settings: db.settings, library: db.library, printers: db.printers.map(Core.publicPrinter), materials: db.materials.map(Core.publicMaterial), reserved: Core.computeReserved(db), onOrder: Core.onOrderMap(db) };
 }
 function fileMeta(ref) { return ref && db.files[ref.id] ? db.files[ref.id] : null; }
 function requesterFile(ref) {
@@ -155,10 +155,15 @@ async function serveStatic(req, res, pathname) {
     const st = await fsp.stat(file);
     if (!st.isFile()) throw new Error('not a file');
     const ext = path.extname(file).toLowerCase();
+    // Code and pages are always revalidated (cheap 304 when unchanged) so a deploy reaches everyone at once.
+    const etag = 'W/"' + st.size + '-' + Math.floor(st.mtimeMs) + '"';
+    const cc = (['.html', '.webmanifest', '.js', '.css'].indexOf(ext) !== -1) ? 'no-cache' : 'public, max-age=300';
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, Object.assign({ ETag: etag, 'Cache-Control': cc }, SECURITY_HEADERS)); return res.end(); }
     res.writeHead(200, Object.assign({
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': st.size,
-      'Cache-Control': (ext === '.html' || ext === '.webmanifest' || path.basename(file) === 'sw.js') ? 'no-cache' : 'public, max-age=300'
+      ETag: etag,
+      'Cache-Control': cc
     }, SECURITY_HEADERS));
     if (req.method === 'HEAD') return res.end();
     fs.createReadStream(file).pipe(res);
@@ -414,7 +419,7 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true });
   }
   if (p === '/api/admin/me') return send(res, 200, { ok: true, defaultPassword: !!db.auth.generated });
-  if (p === '/api/admin/catalog') return send(res, 200, Object.assign({ settings: db.settings, library: db.library, printers: db.printers, materials: db.materials, reserved: Core.computeReserved(db), onOrder: Core.onOrderMap(db) }, Core.adminStockView(db)));
+  if (p === '/api/admin/catalog') return send(res, 200, Object.assign({ settings: db.settings, library: db.library, printers: db.printers, materials: db.materials, brands: db.brands, products: db.products, reserved: Core.computeReserved(db), onOrder: Core.onOrderMap(db) }, Core.adminStockView(db)));
   if (p === '/api/admin/stock' && m === 'POST') {
     const b = await readJson(req, 2 * 1024 * 1024);
     const out = Core.stockOp(db, b, Date.now(), b.op === 'scan' ? 'scan' : b.op === 'email' ? 'email (pasted)' : 'admin');
@@ -487,21 +492,39 @@ async function api(req, res, url) {
   if ((mm = /^\/api\/admin\/requests\/([A-Z0-9-]+)$/.exec(p)) && m === 'DELETE') {
     db.requests = db.requests.filter((r) => r.id !== mm[1]); await save(); return send(res, 200, { ok: true });
   }
-  if ((mm = /^\/api\/admin\/(library|printers|materials)$/.exec(p)) && m === 'PUT') {
+  if ((mm = /^\/api\/admin\/(library|printers|materials|brands|products)$/.exec(p)) && m === 'PUT') {
     const item = await readJson(req, 512 * 1024);
     if (!item || typeof item !== 'object' || Array.isArray(item)) return fail(res, 400, 'Invalid item.');
     const col = mm[1];
-    if (!item.id) item.id = newId(col === 'library' ? 'lib' : col === 'printers' ? 'prn' : 'mat');
+    if (col === 'brands' || col === 'products') {
+      item.name = String(item.name || '').trim().slice(0, 80);
+      if (!item.name) return fail(res, 400, 'A name is required.');
+      if (col === 'brands') {
+        item.website = String(item.website || '').trim().slice(0, 200);
+        if (item.website && !/^https?:\/\//i.test(item.website)) item.website = 'https://' + item.website;
+        if (item.website && !/^https?:\/\/[^\s]+\.[^\s]+$/i.test(item.website)) return fail(res, 400, 'Enter a valid website address.');
+        db.brands = db.brands || [];
+      } else {
+        item.brandId = String(item.brandId || '').slice(0, 80); item.materialId = String(item.materialId || '').slice(0, 80);
+        item.variant = String(item.variant || 'Basic').trim().slice(0, 40) || 'Basic';
+        db.products = db.products || [];
+        if (!db.brands.some((b) => b.id === item.brandId)) return fail(res, 400, 'Unknown brand.');
+        if (!db.materials.some((x) => x.id === item.materialId)) return fail(res, 400, 'Unknown filament.');
+      }
+    }
+    if (!item.id) item.id = newId(col === 'library' ? 'lib' : col === 'printers' ? 'prn' : col === 'brands' ? 'brd' : col === 'products' ? 'prd' : 'mat');
     item.id = String(item.id).slice(0, 80);
+    if (col === 'materials') (item.colors || []).forEach((c) => { if (c && !c.id) c.id = Core.newEntryId(); });
     if (col === 'library' && !item.createdAt) item.createdAt = Date.now();
     if (col === 'printers') item.camera = Core.cleanCamera(item.camera);
     const list = db[col], i = list.findIndex((x) => x.id === item.id);
     if (i === -1) list.push(item); else list[i] = item;
     await save(); return send(res, 200, item);
   }
-  if ((mm = /^\/api\/admin\/(library|printers|materials)\/([^/]+)$/.exec(p)) && m === 'DELETE') {
+  if ((mm = /^\/api\/admin\/(library|printers|materials|brands|products)\/([^/]+)$/.exec(p)) && m === 'DELETE') {
     const col = mm[1], id = decodeURIComponent(mm[2]);
-    db[col] = db[col].filter((x) => x.id !== id);
+    db[col] = (db[col] || []).filter((x) => x.id !== id);
+    if (col === 'brands') db.products = (db.products || []).filter((x) => x.brandId !== id);
     if (col === 'materials') db.printers.forEach((pr) => { pr.materials = (pr.materials || []).filter((x) => x !== id); });
     await save(); return send(res, 200, { ok: true });
   }
@@ -530,7 +553,7 @@ async function api(req, res, url) {
       if (!/^f-[a-z0-9]+$/.test(id) || !files[id]) continue;
       await fsp.writeFile(path.join(UPLOAD_DIR, id), Buffer.from(emb[id].data || '', 'base64'));
     }
-    db = { version: b.version || 1, settings: b.settings || db.settings, library: b.library, printers: b.printers, materials: b.materials, requests: b.requests || [], files: files, auth: db.auth,
+    db = { version: b.version || 1, settings: b.settings || db.settings, library: b.library, printers: b.printers, materials: b.materials, brands: Array.isArray(b.brands) ? b.brands : undefined, products: Array.isArray(b.products) ? b.products : undefined, requests: b.requests || [], files: files, auth: db.auth,
       stockOrders: b.stockOrders || [], stockLog: b.stockLog || [], devTickets: db.devTickets || [] };
     Core.migrate(db, SEED);
     await save(); return send(res, 200, { ok: true });

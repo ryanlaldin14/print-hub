@@ -87,17 +87,81 @@
     if (g === null) return !!(c && c.inStock);
     return g > 0 && (!need || g >= need);
   }
-  function inStock(mat, reserved) { return (mat.colors || []).some(function (c) { return colorAvailable(mat, c, 0, reserved); }); }
+  /* ---------- stock entries & color groups ----------
+   * mat.colors holds one ENTRY per spool group: { id, name, hex, grams, inStock, brandId, productId, variant }.
+   * Two brands of "Black" PLA are two entries. Everything that decides availability reads colorGroups(mat),
+   * which merges entries by color name (grams are summed), so requests keep working per material + color.
+   */
+  function colorGroups(mat) {
+    var order = [], map = {};
+    ((mat && mat.colors) || []).forEach(function (c) {
+      var k = colorKey(c);
+      if (!map[k]) { map[k] = []; order.push(k); }
+      map[k].push(c);
+    });
+    return order.map(function (k) {
+      var list = map[k];
+      if (list.length === 1) return list[0];
+      var tracked = false, g = 0, untrackedIn = false, best = list[0], aliases = [];
+      list.forEach(function (c) {
+        var cg = colorGrams(c);
+        if (cg !== null) { tracked = true; g += cg; if (cg > (colorGrams(best) || 0)) best = c; }
+        else if (c.inStock) untrackedIn = true;
+        (c.aliases || []).forEach(function (a) { if (aliases.indexOf(a) === -1) aliases.push(a); });
+      });
+      var out = { name: best.name, hex: best.hex };
+      if (aliases.length) out.aliases = aliases;
+      if (tracked && (g > 0 || !untrackedIn)) { out.grams = g; out.inStock = g > 0; } else { out.inStock = untrackedIn; }
+      return out;
+    });
+  }
+  /* what visitors get: merged colors only, no brand / product / entry ids */
+  function publicMaterial(mat) {
+    var out = {};
+    Object.keys(mat).forEach(function (k) { if (k !== 'colors') out[k] = mat[k]; });
+    out.colors = colorGroups(mat).map(function (c) {
+      var o = { name: c.name, hex: c.hex, inStock: !!c.inStock };
+      if (colorGrams(c) !== null) o.grams = c.grams;
+      if (c.aliases && c.aliases.length) o.aliases = c.aliases;
+      return o;
+    });
+    return out;
+  }
+  function inStock(mat, reserved) { return colorGroups(mat).some(function (c) { return colorAvailable(mat, c, 0, reserved); }); }
   function hasColor(mat, key, needStock, need, reserved) {
-    return (mat.colors || []).some(function (c) { return colorKey(c) === key && (!needStock || colorAvailable(mat, c, need, reserved)); });
+    return colorGroups(mat).some(function (c) { return colorKey(c) === key && (!needStock || colorAvailable(mat, c, need, reserved)); });
   }
   function findColor(mat, key) {
-    return (mat.colors || []).filter(function (c) { return colorKey(c) === key; })[0] || null;
+    return colorGroups(mat).filter(function (c) { return colorKey(c) === key; })[0] || null;
   }
+  function entriesFor(mat, key) { return ((mat && mat.colors) || []).filter(function (c) { return colorKey(c) === key; }); }
   function materialAvailable(mat, reserved) {
     var t = 0, tracked = false;
-    (mat.colors || []).forEach(function (c) { var g = availableGrams(mat, c, reserved); if (g !== null) { t += g; tracked = true; } });
+    colorGroups(mat).forEach(function (c) { var g = availableGrams(mat, c, reserved); if (g !== null) { t += g; tracked = true; } });
     return tracked ? t : null;
+  }
+  function newEntryId() { return 's' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4); }
+  function brandName(db, id) { var b = ((db && db.brands) || []).filter(function (x) { return x.id === id; })[0]; return b ? b.name : ''; }
+  function productName(db, id) { var p = ((db && db.products) || []).filter(function (x) { return x.id === id; })[0]; return p ? p.name : ''; }
+  function entryLabel(db, e) { return [brandName(db, e.brandId), productName(db, e.productId)].filter(Boolean).join(' '); }
+  /* which material holds stock for a product's variant: a variant material (e.g. PLA-CF under PLA) or the base itself */
+  function stockTarget(materials, baseId, variant) {
+    var v = String(variant || '').trim().toLowerCase();
+    var hit = v ? materials.filter(function (m) { return m.baseId === baseId && String(m.variantName || '').trim().toLowerCase() === v; })[0] : null;
+    return hit || materials.filter(function (m) { return m.id === baseId; })[0] || null;
+  }
+  /* take grams out of one color's entries: the smallest entry that covers it, else drain the biggest first.
+   * Returns [{ entry, grams }] for what was actually taken. */
+  function deductGrams(mat, key, used) {
+    var list = entriesFor(mat, key).filter(function (c) { return colorGrams(c) !== null && c.grams > 0; });
+    var fit = list.filter(function (c) { return c.grams >= used; }).sort(function (a, b) { return a.grams - b.grams; })[0];
+    if (fit) { fit.grams -= used; fit.inStock = fit.grams > 0; return [{ entry: fit, grams: used }]; }
+    var left = used, took = [];
+    list.sort(function (a, b) { return b.grams - a.grams; }).forEach(function (c) {
+      if (left <= 0) return;
+      var t = Math.min(c.grams, left); c.grams -= t; c.inStock = c.grams > 0; left -= t; took.push({ entry: c, grams: t });
+    });
+    return took;
   }
 
   /* Spec-based check used by the admin "auto-select" helper and warnings. */
@@ -126,7 +190,7 @@
     var reserved = ctx.reserved || {};
     function needFor(s) { return ctx.needGrams && s ? ctx.needGrams(s) : 0; }
     function enough(m, key, need) {
-      return key ? hasColor(m, key, true, need, reserved) : (m.colors || []).some(function (c) { return colorAvailable(m, c, need, reserved); });
+      return key ? hasColor(m, key, true, need, reserved) : colorGroups(m).some(function (c) { return colorAvailable(m, c, need, reserved); });
     }
 
     function exists(sizeList, matList, key) {
@@ -148,7 +212,7 @@
     // colour universe = union of colours across allowed materials (by name)
     var colorMap = {}, colorList = [];
     mats.forEach(function (m) {
-      (m.colors || []).forEach(function (c) {
+      colorGroups(m).forEach(function (c) {
         var k = colorKey(c);
         if (!colorMap[k]) { colorMap[k] = { key: k, name: c.name, hex: c.hex }; colorList.push(colorMap[k]); }
       });
@@ -361,13 +425,17 @@
         var used = Math.round(Number(payload.grams));
         var o = req.options || {};
         var mt = (db.materials || []).filter(function (m) { return m.id === o.materialId; })[0];
-        var col = mt ? findColor(mt, colorKey(o.color)) : null;
+        var ckey = colorKey(o.color);
+        var col = mt ? findColor(mt, ckey) : null;
         if (used > 0 && col) {
           var before = colorGrams(col);
-          if (before !== null) { col.grams = Math.max(0, before - used); col.inStock = col.grams > 0; }
+          var took = before !== null ? deductGrams(mt, ckey, used) : [];
+          var after = before !== null ? colorGrams(findColor(mt, ckey)) : null;
+          var srcs = took.map(function (t) { return entryLabel(db, t.entry) || '[Unknown brand]'; });
           req.gramsUsed = used;
           req.history.push({ at: at, by: 'admin', internal: true, message: 'Used ' + used + ' g of ' + mt.name + ' ' + col.name +
-            (before !== null ? '. ' + fmtGrams(col.grams) + ' left on hand.' : ' (stock not tracked for this color).') });
+            (srcs.length ? ' (' + srcs.join(', ') + ')' : '') +
+            (before !== null ? '. ' + fmtGrams(after) + ' left on hand.' : ' (stock not tracked for this color).') });
         }
       }
       if (a.to === 'completed' && req.type === 'library' && req.item) {
@@ -475,10 +543,12 @@
     return map;
   }
   function addGrams(mat, col, grams) {
-    var g = colorGrams(col);
-    col.grams = Math.max(0, (g === null ? 0 : g) + grams);
-    col.inStock = col.grams > 0;
-    return col.grams;
+    var key = colorKey(col), t = entriesFor(mat, key)[0] || col;
+    var g = colorGrams(t);
+    t.grams = Math.max(0, (g === null ? 0 : g) + grams);
+    t.inStock = t.grams > 0;
+    var tot = findColor(mat, key);
+    return tot && colorGrams(tot) !== null ? colorGrams(tot) : t.grams;
   }
   function findMatColor(db, materialId, colorName) {
     var mat = (db.materials || []).filter(function (m) { return m.id === materialId; })[0];
@@ -533,7 +603,7 @@
   }
   function matchColor(mat, text) {
     var best = null, bestLen = 0;
-    (mat.colors || []).forEach(function (c) {
+    colorGroups(mat).forEach(function (c) {
       var names = [c.name].concat(Array.isArray(c.aliases) ? c.aliases : []);
       names.forEach(function (n) { if (n.length > bestLen && hasTerm(text, n)) { best = c; bestLen = n.length; } });
     });
@@ -541,7 +611,7 @@
   }
   /* every stocked color named in the text (skips names contained in a longer match, e.g. "Blue" in "Ultramarine Blue") */
   function matchColors(mat, text) {
-    var hits = (mat.colors || []).filter(function (c) { return hasTerm(text, c.name) || (c.aliases || []).some(function (a) { return hasTerm(text, a); }); });
+    var hits = colorGroups(mat).filter(function (c) { return hasTerm(text, c.name) || (c.aliases || []).some(function (a) { return hasTerm(text, a); }); });
     return hits.filter(function (c) { return !hits.some(function (o) { return o !== c && o.name.length > c.name.length && normText(o.name).indexOf(normText(c.name).trim()) !== -1; }); });
   }
   function resolveMaterial(db, ref) {
@@ -734,11 +804,32 @@
   }
 
   /* ---------- data upgrades ---------- */
+  var DEFAULT_BRANDS = [
+    ['3D-Fuel', 'https://www.3dfuel.com'], ['Amolen', 'https://amolen.com'], ['Bambu Lab', 'https://bambulab.com'],
+    ['CookieCad', 'https://cookiecad.com'], ['Creality', 'https://www.creality.com'], ['Elegoo', 'https://www.elegoo.com'],
+    ['eSun', 'https://www.esun3d.com'], ['Inland', 'https://www.microcenter.com'], ['Overture', 'https://overture3d.com'],
+    ['Polymaker', 'https://polymaker.com'], ['Protopasta', 'https://www.proto-pasta.com'], ['Prusament', 'https://prusament.com'],
+    ['Sunlu', 'https://www.sunlu.com'], ['Voxel', '']
+  ];
   function migrate(db, seed) {
     var changed = false;
     if (db && !Array.isArray(db.stockOrders)) { db.stockOrders = []; changed = true; }
     if (db && !Array.isArray(db.stockLog)) { db.stockLog = []; changed = true; }
     if (db && !Array.isArray(db.devTickets)) { db.devTickets = []; changed = true; }
+    // brands / products / stock entries (filament page redesign)
+    if (db && !Array.isArray(db.brands)) {
+      db.brands = DEFAULT_BRANDS.map(function (b) { return { id: slugify(b[0]), name: b[0], website: b[1] }; }); changed = true;
+    }
+    if (db && !Array.isArray(db.products)) { db.products = []; changed = true; }
+    if (db) {
+      var byId = {};
+      (db.materials || []).forEach(function (m) { byId[m.id] = m; });
+      // CF filament is a variant of its base material (stock is still kept in its own material so printers and requests are unaffected)
+      if (byId.placf && byId.pla && !byId.placf.baseId) { byId.placf.baseId = 'pla'; byId.placf.variantName = 'CF'; changed = true; }
+      (db.materials || []).forEach(function (m) {
+        (m.colors || []).forEach(function (c) { if (!c.id) { c.id = newEntryId(); changed = true; } });
+      });
+    }
     if (db && seed && seed.materials) (db.materials || []).forEach(function (m) {
       var sm = seed.materials.filter(function (x) { return x.id === m.id; })[0];
       if (m.aliases === undefined && sm && sm.aliases) { m.aliases = sm.aliases.slice(); changed = true; }
@@ -861,6 +952,8 @@
     MODEL_EXT: MODEL_EXT, IMAGE_EXT: IMAGE_EXT, HARD_NOZZLES: HARD_NOZZLES,
     ext: ext, colorKey: colorKey, scaled: scaled, hasDims: hasDims, fmtDims: fmtDims, isEmail: isEmail,
     printerActive: printerActive, runs: runs, fits: fits, inStock: inStock, findColor: findColor, hardwareIssues: hardwareIssues,
+    colorGroups: colorGroups, publicMaterial: publicMaterial, entriesFor: entriesFor, newEntryId: newEntryId, stockTarget: stockTarget,
+    brandName: brandName, productName: productName, entryLabel: entryLabel, DEFAULT_BRANDS: DEFAULT_BRANDS,
     evaluate: evaluate, libraryContext: libraryContext, customContext: customContext,
     validateRequest: validateRequest, trackingId: trackingId, newRequest: newRequest,
     applyAdminAction: applyAdminAction, applyRequesterAction: applyRequesterAction, ACTIONS: ACTIONS,

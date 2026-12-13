@@ -683,3 +683,17 @@ body.no-scroll { overflow: hidden; }
 .attach-chip .x svg { width: 12px; height: 12px; }
 .attach-thumb { padding: 0; border: 0; background: none; cursor: zoom-in; }
 .attach-thumb:hover img { border-color: var(--gold); }
+
+/* ---------- filament material pages ---------- */
+.mat-card { width: 100%; text-align: left; color: var(--text); font: inherit; cursor: pointer; }
+.mat-card:hover, .entry-row:hover { border-color: var(--hud); }
+.entry-row {
+  display: flex; align-items: center; gap: 14px; width: 100%; text-align: left; margin-top: 8px; padding: 12px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); font: inherit; cursor: pointer;
+}
+.entry-row .grow { flex: 1; min-width: 0; }
+.entry-row .amt { white-space: nowrap; font-size: 14px; }
+.sw.big { width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.3); flex: none; display: inline-block; }
+.crumbs { font-size: 12.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+.linkish { background: none; border: none; padding: 0; color: var(--hud); cursor: pointer; font: inherit; letter-spacing: inherit; text-transform: inherit; }
+.linkish:hover { text-decoration: underline; }

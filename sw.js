@@ -5,7 +5,7 @@
  * Bump VERSION when you change any file listed in SHELL so installed apps pick up the update.
  */
 'use strict';
-const VERSION = 'v2';
+const VERSION = 'v4';
 const CACHE = 'print-hub-' + VERSION;
 const SHELL = [
   './',
@@ -56,14 +56,12 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Static assets: serve the cache immediately, refresh it in the background.
+  // Static assets (site.js, core.js, styles...): network first so people always get the newest code
+  // when online. The cached copy is only used when offline.
   e.respondWith(
-    caches.match(req).then((cached) => {
-      const refresh = fetch(req).then((res) => {
-        if (res && res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {}); }
-        return res;
-      }).catch(() => cached);
-      return cached || refresh;
-    })
+    fetch(req, { cache: 'no-cache' }).then((res) => {
+      if (res && res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {}); }
+      return res;
+    }).catch(() => caches.match(req))
   );
 });

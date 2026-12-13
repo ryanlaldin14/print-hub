@@ -37,3 +37,15 @@ Alerts are configured with environment variables (set them in the Render dashboa
 **Test it:** the Dev Requests tab has a **Send test alert** button that verifies your setup without creating a ticket.
 
 If no channel is configured, or an alert fails, the ticket is still saved and the Dev Requests tab shows a warning; use **Send alert again** on a ticket to retry. Locally, run e.g. `DEV_WEBHOOK_URL=https://ntfy.sh/my-topic ./start-local.sh`.
+
+## Filament pages (brand → product → color)
+
+Admin → **Filament** has one page per material (PLA, PETG, …). Each page has a tab per kind of filament you have in stock (Basic, Matte, Silk+, CF …) plus **Colors used before** for colors that hit 0 g.
+
+- **+ Add filament** walks Brand → Product → Color & amount (spools × size). Pick a brand or **+ Add brand** (name + website); pick a product or **+ New product** (its *variant tab* decides where it shows).
+- The starter brands are 3D-Fuel, Amolen, Bambu Lab, CookieCad, Creality, Elegoo, eSun, Inland, Overture, Polymaker, Protopasta, Prusament, Sunlu and Voxel. Check their website links and edit any that are wrong.
+- Stock you had before sits under **[Unknown brand]**. Open an entry and pick its brand and product to file it properly.
+- CF/GF filaments show as a tab on their base material's page (PLA-CF is the CF tab on PLA). Under the hood they stay separate materials, so printers, hardened-nozzle rules and requests work as before. To make another one (e.g. PLA-GF), use **New material type** and set *Variant of*.
+- Requests still match on material + color: "Black PLA" adds up every brand's Black PLA. When a print is marked printed, the grams come off the smallest spool that covers it (or the biggest first if none does), and the history note says which.
+- Visitors never see brands or products, only the merged colors.
+- Backups (Settings → Export) include brands and products.
