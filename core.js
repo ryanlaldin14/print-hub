@@ -92,6 +92,8 @@
    * Two brands of "Black" PLA are two entries. Everything that decides availability reads colorGroups(mat),
    * which merges entries by color name (grams are summed), so requests keep working per material + color.
    */
+  var NEUTRAL_HEX = '#8A93A3';   // shown when a maker publishes no hex. The data itself stays blank.
+  function hexOf(c) { return c && /^#[0-9a-f]{6}$/i.test(c.hex || '') ? c.hex : NEUTRAL_HEX; }
   function colorGroups(mat) {
     var order = [], map = {};
     ((mat && mat.colors) || []).forEach(function (c) {
@@ -109,7 +111,7 @@
         else if (c.inStock) untrackedIn = true;
         (c.aliases || []).forEach(function (a) { if (aliases.indexOf(a) === -1) aliases.push(a); });
       });
-      var out = { name: best.name, hex: best.hex };
+      var out = { name: best.name, hex: best.hex || (list.filter(function (c) { return c.hex; })[0] || {}).hex || '' };
       if (aliases.length) out.aliases = aliases;
       if (tracked && (g > 0 || !untrackedIn)) { out.grams = g; out.inStock = g > 0; } else { out.inStock = untrackedIn; }
       return out;
@@ -120,7 +122,8 @@
     var out = {};
     Object.keys(mat).forEach(function (k) { if (k !== 'colors') out[k] = mat[k]; });
     out.colors = colorGroups(mat).map(function (c) {
-      var o = { name: c.name, hex: c.hex, inStock: !!c.inStock };
+      var o = { name: c.name, hex: hexOf(c), inStock: !!c.inStock };
+      if (!c.hex) o.noHex = true;
       if (colorGrams(c) !== null) o.grams = c.grams;
       if (c.aliases && c.aliases.length) o.aliases = c.aliases;
       return o;
@@ -214,10 +217,10 @@
     mats.forEach(function (m) {
       colorGroups(m).forEach(function (c) {
         var k = colorKey(c);
-        if (!colorMap[k]) { colorMap[k] = { key: k, name: c.name, hex: c.hex }; colorList.push(colorMap[k]); }
+        if (!colorMap[k]) { colorMap[k] = { key: k, name: c.name, hex: hexOf(c) }; colorList.push(colorMap[k]); }
       });
     });
-    if (mat) colorList.forEach(function (c) { var mc = findColor(mat, c.key); if (mc) c.hex = mc.hex; });
+    if (mat) colorList.forEach(function (c) { var mc = findColor(mat, c.key); if (mc) c.hex = hexOf(mc); });
     var colorName = ckey && colorMap[ckey] ? colorMap[ckey].name : '';
 
     var sizeStates = sizes.map(function (s) {
@@ -555,9 +558,33 @@
     var col = mat ? findColor(mat, colorKey(colorName)) : null;
     return { mat: mat, col: col };
   }
-  function itemLabel(db, it) {
+  function itemName(db, it) {
+    if (it.brandId) return [entryLabel(db, it) || it.brandId, it.color].join(' ');
     var f = findMatColor(db, it.materialId, it.color);
-    return fmtGrams(it.grams) + ' ' + (f.mat ? f.mat.name : it.materialId) + ' ' + (f.col ? f.col.name : it.color);
+    return (f.mat ? f.mat.name : it.materialId) + ' ' + (f.col ? f.col.name : it.color);
+  }
+  function itemLabel(db, it) { return fmtGrams(it.grams) + ' ' + itemName(db, it); }
+  /* put grams on the right stock entry. Items picked by brand/product go to that exact entry (created if new);
+   * older items (emails, QR scans) go to the first entry with that color. */
+  function addToEntry(db, it, grams) {
+    var mat = (db.materials || []).filter(function (m) { return m.id === it.materialId; })[0];
+    if (!mat) return null;
+    if (it.brandId) {
+      var key = colorKey(it.color), pid = it.productId || '';
+      var e = (mat.colors || []).filter(function (c) { return (c.brandId || '') === it.brandId && (c.productId || '') === pid && colorKey(c) === key; })[0];
+      if (!e) {
+        e = { id: newEntryId(), name: it.color, hex: it.hex || '', brandId: it.brandId, productId: pid, grams: 0, inStock: false };
+        if (it.makerCode) e.makerCode = it.makerCode;
+        if (!mat.baseId && it.variant) e.variant = it.variant;
+        (mat.colors = mat.colors || []).push(e);
+      }
+      var g = colorGrams(e); e.grams = Math.max(0, (g === null ? 0 : g) + grams); e.inStock = e.grams > 0;
+      var tot = findColor(mat, key);
+      return { mat: mat, col: tot, total: tot && colorGrams(tot) !== null ? colorGrams(tot) : e.grams };
+    }
+    var f = findMatColor(db, it.materialId, it.color);
+    if (!f.col) return null;
+    return { mat: f.mat, col: f.col, total: addGrams(f.mat, f.col, grams) };
   }
   /* receive what's left on every item of an order */
   function receiveOrder(db, o, at, source) {
@@ -565,11 +592,10 @@
     (o.items || []).forEach(function (it) {
       var left = Math.max(0, (it.grams || 0) - (it.receivedGrams || 0));
       if (!left) return;
-      var f = findMatColor(db, it.materialId, it.color);
-      if (!f.col) return;
-      addGrams(f.mat, f.col, left);
+      var r = addToEntry(db, it, left);
+      if (!r) return;
       it.receivedGrams = it.grams;
-      added.push(fmtGrams(left) + ' ' + f.mat.name + ' ' + f.col.name);
+      added.push(fmtGrams(left) + ' ' + itemName(db, it));
     });
     o.status = 'received'; o.updatedAt = at;
     stockLog(db, at, source, 'Received' + (o.ref ? ' order ' + o.ref : '') + ': ' + (added.join(', ') || 'nothing left to add'));
@@ -718,7 +744,12 @@
       var mat = resolveMaterial(db, x.materialId || x.material);
       var col = mat ? (findColor(mat, colorKey(x.color)) || matchColor(mat, normText(x.color))) : null;
       var grams = Number(x.grams) > 0 ? Math.round(Number(x.grams)) : Math.round((Number(x.spoolGrams) || 1000) * (Number(x.spools) || Number(x.qty) || 1));
-      if (mat && col && grams > 0 && grams <= 100000) ok.push({ materialId: mat.id, color: col.name, grams: grams, receivedGrams: 0, raw: '' });
+      if (x.brandId && mat && String(x.color || '').trim() && (db.brands || []).some(function (b) { return b.id === x.brandId; }) && grams > 0 && grams <= 100000) {
+        // picked from Brand → Product → Color: the color may not be in stock yet, it is created when the filament arrives
+        ok.push({ materialId: mat.id, color: String(x.color).trim().slice(0, 40), grams: grams, receivedGrams: 0, raw: '',
+          brandId: x.brandId, productId: String(x.productId || '').slice(0, 80), variant: String(x.variant || '').slice(0, 40),
+          hex: /^#[0-9a-f]{6}$/i.test(x.hex || '') ? String(x.hex).toUpperCase() : '', makerCode: String(x.makerCode || '').slice(0, 40) });
+      } else if (mat && col && grams > 0 && grams <= 100000) ok.push({ materialId: mat.id, color: col.name, grams: grams, receivedGrams: 0, raw: '' });
       else bad.push(String((x.material || x.materialId || '?') + ' ' + (x.color || '?')));
     });
     return { items: ok, bad: bad };
@@ -764,7 +795,7 @@
           var r = cleanItems(db, [{ materialId: p.materialId, color: p.color, grams: p.grams }]);
           if (!r.items.length) return { ok: false, error: 'Pick a filament, color and amount.' };
           r.items[0].raw = raw;
-          if (order.status === 'received') { var f = findMatColor(db, r.items[0].materialId, r.items[0].color); addGrams(f.mat, f.col, r.items[0].grams); r.items[0].receivedGrams = r.items[0].grams; }
+          if (order.status === 'received') { addToEntry(db, r.items[0], r.items[0].grams); r.items[0].receivedGrams = r.items[0].grams; }
           order.items.push(r.items[0]);
           stockLog(db, at, source, (order.status === 'received' ? 'Added ' : 'On order: ') + itemLabel(db, r.items[0]) + ' (from "' + raw.slice(0, 60) + '")');
         }
@@ -778,8 +809,8 @@
         if (!c2.items.length) return { ok: false, error: 'No recognised filament' + (c2.bad.length ? ' (' + c2.bad.join(', ') + ')' : '') + '.' };
         var out = [];
         c2.items.forEach(function (it) {
-          var f = findMatColor(db, it.materialId, it.color);
-          var total = addGrams(f.mat, f.col, it.grams), cleared = 0, need = it.grams;
+          var ar = addToEntry(db, it, it.grams), f = { mat: ar.mat, col: ar.col };
+          var total = ar.total, cleared = 0, need = it.grams;
           db.stockOrders.slice().reverse().forEach(function (o3) { // oldest open order first
             if (o3.status !== 'ordered' || need <= 0) return;
             o3.items.forEach(function (x) {
@@ -790,7 +821,7 @@
             if (o3.items.length && o3.items.every(function (x) { return (x.receivedGrams || 0) >= x.grams; }) && !(o3.unmatched || []).length) { o3.status = 'received'; o3.updatedAt = at; }
           });
           out.push({ materialId: it.materialId, color: it.color, added: it.grams, total: total, clearedFromOrders: cleared });
-          stockLog(db, at, source, (p.op === 'scan' ? 'Scanned in ' : 'Added ') + fmtGrams(it.grams) + ' ' + f.mat.name + ' ' + f.col.name + ' → ' + fmtGrams(total) + ' on hand' + (cleared ? ' (matched ' + fmtGrams(cleared) + ' on order)' : ''));
+          stockLog(db, at, source, (p.op === 'scan' ? 'Scanned in ' : 'Added ') + fmtGrams(it.grams) + ' ' + itemName(db, it) + ' → ' + fmtGrams(total) + ' on hand' + (cleared ? ' (matched ' + fmtGrams(cleared) + ' on order)' : ''));
         });
         return { ok: true, results: out, skipped: c2.bad };
       }
@@ -804,6 +835,188 @@
   }
 
   /* ---------- data upgrades ---------- */
+  /* ---------- manufacturer catalog (manufacturer-colors.json) ----------
+   * Products are merged into db.products so the Product list starts full. Colors are NOT stored in the database:
+   * the screens read them from the file, keyed by product.makerKey. */
+  var MAKER_PAGE = { 'PLA': 'pla', 'PETG': 'petg', 'ABS': 'abs', 'ASA': 'asa', 'TPU': 'tpu', 'PA-CF': 'pacf' };
+  function nkey(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9+]+/g, ' ').trim(); }
+  function makerKeyOf(brandName, material, product) { return nkey(brandName) + '|' + nkey(material) + '|' + nkey(product); }
+  /* "Bambu PLA Matte" is shown as "PLA Matte" under Bambu Lab, because the label already starts with the brand */
+  function stripBrand(brandName, product) {
+    var tries = [brandName, String(brandName).split(/\s+/)[0]];
+    for (var i = 0; i < tries.length; i++) {
+      var pre = tries[i] + ' ';
+      if (product.length > pre.length && product.slice(0, pre.length).toLowerCase() === pre.toLowerCase()) return product.slice(pre.length).trim();
+    }
+    return product;
+  }
+  function makerIndex(maker) {
+    var idx = {};
+    ((maker && maker.brands) || []).forEach(function (b) {
+      (b.products || []).forEach(function (p) { idx[makerKeyOf(b.brand, p.material, p.product)] = p; });
+    });
+    return idx;
+  }
+  /* add the maker's products (and fill makerKey on products you typed yourself). Never changes or removes anything you made. */
+  function mergeMakerProducts(db, maker) {
+    if (!db || !maker || !Array.isArray(maker.brands)) return false;
+    db.brands = db.brands || []; db.products = db.products || [];
+    var changed = false, byId = {}, byKey = {}, names = {};
+    db.products.forEach(function (p) { byId[p.id] = p; if (p.makerKey) byKey[p.makerKey] = p; names[p.brandId + '|' + p.materialId + '|' + nkey(p.name)] = p; });
+    maker.brands.forEach(function (mb) {
+      var brand = db.brands.filter(function (b) { return nkey(b.name) === nkey(mb.brand); })[0];
+      if (!brand) return;
+      // short names must stay unique inside a brand + page, or the full file name is kept
+      var counts = {};
+      (mb.products || []).forEach(function (p) { var pg = MAKER_PAGE[p.material]; if (pg) { var k = pg + '|' + nkey(stripBrand(mb.brand, p.product)); counts[k] = (counts[k] || 0) + 1; } });
+      (mb.products || []).forEach(function (p) {
+        var page = MAKER_PAGE[p.material];
+        if (!page) return;
+        var mk = makerKeyOf(mb.brand, p.material, p.product);
+        if (byKey[mk]) return;
+        var short = stripBrand(mb.brand, p.product), name = counts[page + '|' + nkey(short)] > 1 ? p.product : short;
+        var typed = names[brand.id + '|' + page + '|' + nkey(name)];
+        if (typed && !typed.makerKey) { typed.makerKey = mk; byKey[mk] = typed; changed = true; return; }
+        var id = ('mc-' + brand.id + '-' + page + '-' + slugify(name)).slice(0, 80), n = 2, base = id;
+        while (byId[id]) id = base.slice(0, 76) + '-' + n++;
+        var rec = { id: id, brandId: brand.id, name: name, materialId: page, variant: p.variant || 'Basic', makerKey: mk, source: 'maker' };
+        if (p.source_url) rec.url = p.source_url;
+        db.products.push(rec); byId[id] = rec; byKey[mk] = rec; changed = true;
+      });
+    });
+    if (maker.checked && db.makerChecked !== maker.checked) { db.makerChecked = maker.checked; changed = true; }
+    return changed;
+  }
+  /* ---------- slicer profiles (filament-profiles.csv) ----------
+   * The list you export from the slicers. A product links to a profile by NAME only (product.profiles = { bambu, orca });
+   * temperatures, density and flow shown on the product page are read from the list row, never stored on the product. */
+  var SLICERS = [
+    { id: 'bambu', csv: 'bambu studio', label: 'Bambu Studio', printer: 'H2C' },
+    { id: 'orca', csv: 'orca-flashforge', label: 'Orca-FlashForge', printer: 'AD5X' }
+  ];
+  function parseCsv(text) {
+    var rows = [], row = [], f = '', q = false, i, c;
+    text = String(text || '').replace(/^\uFEFF/, '');
+    for (i = 0; i < text.length; i++) {
+      c = text[i];
+      if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+      else if (c === '"') q = true;
+      else if (c === ',') { row.push(f); f = ''; }
+      else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); f = ''; if (row.length > 1 || row[0] !== '') rows.push(row); row = []; }
+      else f += c;
+    }
+    if (f !== '' || row.length) { row.push(f); rows.push(row); }
+    return rows;
+  }
+  function numOrNull(x) { var n = parseFloat(x); return isFinite(n) ? n : null; }
+  function slicerOf(label) { var k = String(label || '').trim().toLowerCase(); var s = SLICERS.filter(function (x) { return x.csv === k; })[0]; return s ? s.id : ''; }
+  function profilesFromCsv(text) {
+    var t = parseCsv(text);
+    if (t.length < 2) return { error: 'That file has no rows.' };
+    var head = t[0].map(function (x) { return String(x).trim().toLowerCase(); }), col = {};
+    head.forEach(function (n, i) { col[n] = i; });
+    var miss = ['slicer', 'select_in_slicer'].filter(function (k) { return col[k] === undefined; });
+    if (miss.length) return { error: 'That does not look like the profile list (missing column: ' + miss.join(', ') + ').' };
+    var rows = [], seen = {}, skipped = 0;
+    t.slice(1, 5001).forEach(function (r) {
+      var g = function (k) { return col[k] === undefined ? '' : String(r[col[k]] === undefined ? '' : r[col[k]]).trim(); };
+      var sid = slicerOf(g('slicer')), name = g('select_in_slicer').slice(0, 160);
+      var key = sid + '|' + name.toLowerCase();
+      if (!sid || !name || seen[key]) { skipped++; return; }
+      seen[key] = 1;
+      rows.push({ slicer: sid, name: name, preset: g('full_preset_name').slice(0, 200), source: /^built/i.test(g('source')) ? 'Built-in' : 'Custom',
+        brand: g('brand').slice(0, 60), type: g('filament_type').slice(0, 40), forOur: g('for_our_printer').toLowerCase() === 'yes',
+        nozzles: g('nozzle_sizes').slice(0, 40), printers: g('compatible_printers').slice(0, 200),
+        temp: numOrNull(g('nozzle_temp_c')), tempRange: g('nozzle_temp_range_c').slice(0, 20), plate: numOrNull(g('textured_plate_temp_c')),
+        density: numOrNull(g('density_g_cm3')), flow: numOrNull(g('max_volumetric_speed_mm3_s')), basedOn: g('based_on').slice(0, 200), note: g('note').slice(0, 80) });
+    });
+    if (!rows.length) return { error: 'No Bambu Studio or Orca-FlashForge profiles were found in that file.' };
+    return { rows: rows, skipped: skipped };
+  }
+  function profileRow(db, name, slicerId) {
+    var k = String(name || '').trim().toLowerCase();
+    if (!k || !db.profiles || !db.profiles.rows) return null;
+    return db.profiles.rows.filter(function (r) { return r.slicer === slicerId && r.name.toLowerCase() === k; })[0] || null;
+  }
+  /* { name, row, status: 'linked' | 'missing' | 'none' } */
+  function productProfile(db, p, slicerId) {
+    var name = p && p.profiles && p.profiles[slicerId] || '';
+    if (!name) return { name: '', row: null, status: 'none' };
+    var row = profileRow(db, name, slicerId);
+    return { name: name, row: row, status: row ? 'linked' : 'missing' };
+  }
+  /* only links a product when its name is EXACTLY a profile's name. Never replaces a link you set yourself. */
+  function autoLinkProfiles(db) {
+    if (!db.profiles || !db.profiles.rows || !db.profiles.rows.length) return 0;
+    var n = 0, byName = {};
+    db.profiles.rows.forEach(function (r) { byName[r.slicer + '|' + nkey(r.name)] = r; });
+    (db.products || []).forEach(function (p) {
+      var bk = nkey(brandName(db, p.brandId));
+      var keys = [];
+      if (p.makerKey) keys.push(p.makerKey.split('|')[2]);
+      keys.push(nkey(brandName(db, p.brandId) + ' ' + p.name));
+      SLICERS.forEach(function (s) {
+        if (p.profiles && p.profiles[s.id]) return;
+        for (var i = 0; i < keys.length; i++) {
+          var r = keys[i] && byName[s.id + '|' + keys[i]];
+          if (r) { (p.profiles = p.profiles || {})[s.id] = r.name; n++; break; }
+        }
+        if (!(p.profiles && p.profiles[s.id])) {   // a bare product name only counts when the profile is the same brand's
+          var r2 = byName[s.id + '|' + nkey(p.name)];
+          if (r2 && nkey(r2.brand) === bk) { (p.profiles = p.profiles || {})[s.id] = r2.name; n++; }
+        }
+      });
+    });
+    return n;
+  }
+  /* ranked suggestions for the "link a profile" picker (a suggestion, never an automatic link) */
+  function profileCandidates(db, p, slicerId) {
+    var rows = ((db.profiles && db.profiles.rows) || []).filter(function (r) { return r.slicer === slicerId; });
+    var bn = brandName(db, p.brandId), bk = nkey(bn), page = String(p.materialId || '').toUpperCase().replace('PACF', 'PA-CF');
+    var want = nkey(p.name).split(' ').filter(function (w) { return w.length > 1 && w !== nkey(bn); });
+    return rows.map(function (r) {
+      var have = nkey(r.name).split(' '), hit = want.filter(function (w) { return have.indexOf(w) !== -1; }).length;
+      var score = (nkey(r.brand) === bk ? 50 : r.brand === 'Generic' ? 5 : 0) + (want.length ? 40 * hit / want.length : 0) + (String(r.type).toUpperCase().indexOf(page.replace(/-.*/, '')) === 0 ? 10 : 0) - (r.note ? 30 : 0);
+      return { row: r, score: score };
+    }).sort(function (a, b) { return b.score - a.score || (a.row.name < b.row.name ? -1 : 1); }).map(function (x) { return x.row; });
+  }
+  function profileSummary(db) {
+    var P = db.profiles, out = { at: P ? P.at : null, file: P ? P.file || '' : '', count: { bambu: 0, orca: 0 }, missing: [], unlinked: 0 };
+    if (!P || !P.rows) return out;
+    P.rows.forEach(function (r) { out.count[r.slicer] = (out.count[r.slicer] || 0) + 1; });
+    var stocked = {};
+    (db.materials || []).forEach(function (m) { (m.colors || []).forEach(function (c) { if (c.productId) stocked[c.productId] = 1; }); });
+    (db.products || []).forEach(function (p) {
+      var any = false;
+      SLICERS.forEach(function (s) {
+        var st = productProfile(db, p, s.id);
+        if (st.status === 'missing') out.missing.push({ productId: p.id, product: [brandName(db, p.brandId), p.name].join(' '), slicer: s.id, profile: st.name });
+        if (st.status !== 'none') any = true;
+      });
+      if (!any && stocked[p.id]) out.unlinked++;
+    });
+    return out;
+  }
+  /* shared by the server and demo mode: only these fields are kept, so a product can never carry slicer settings */
+  function cleanProduct(item, db) {
+    var name = String(item.name || '').trim().slice(0, 80);
+    if (!name) return { error: 'A name is required.' };
+    var url = function (u) { u = String(u || '').trim().slice(0, 500); return !u ? '' : /^https?:\/\/[^\s]+$/i.test(u) ? u : null; };
+    var ds = url(item.dataSheet), ph = url(item.photoUrl), mu = url(item.url);
+    if (ds === null || ph === null) return { error: 'Links must start with http:// or https://.' };
+    if (mu === null) mu = '';
+    if (!(db.brands || []).some(function (b) { return b.id === item.brandId; })) return { error: 'Unknown brand.' };
+    if (!(db.materials || []).some(function (m) { return m.id === item.materialId; })) return { error: 'Unknown filament.' };
+    var out = { id: String(item.id || '').slice(0, 80), brandId: String(item.brandId), name: name, materialId: String(item.materialId),
+      variant: String(item.variant || 'Basic').trim().slice(0, 40) || 'Basic' };
+    if (item.makerKey) out.makerKey = String(item.makerKey).slice(0, 200);
+    if (item.source === 'maker') out.source = 'maker';
+    if (mu) out.url = mu; if (ds) out.dataSheet = ds; if (ph) out.photoUrl = ph;
+    var pr = {};
+    SLICERS.forEach(function (s) { var v = item.profiles && item.profiles[s.id]; if (v) pr[s.id] = String(v).trim().slice(0, 160); });
+    if (Object.keys(pr).length) out.profiles = pr;
+    return { product: out };
+  }
   var DEFAULT_BRANDS = [
     ['3D-Fuel', 'https://www.3dfuel.com'], ['Amolen', 'https://amolen.com'], ['Bambu Lab', 'https://bambulab.com'],
     ['CookieCad', 'https://cookiecad.com'], ['Creality', 'https://www.creality.com'], ['Elegoo', 'https://www.elegoo.com'],
@@ -952,7 +1165,10 @@
     MODEL_EXT: MODEL_EXT, IMAGE_EXT: IMAGE_EXT, HARD_NOZZLES: HARD_NOZZLES,
     ext: ext, colorKey: colorKey, scaled: scaled, hasDims: hasDims, fmtDims: fmtDims, isEmail: isEmail,
     printerActive: printerActive, runs: runs, fits: fits, inStock: inStock, findColor: findColor, hardwareIssues: hardwareIssues,
-    colorGroups: colorGroups, publicMaterial: publicMaterial, entriesFor: entriesFor, newEntryId: newEntryId, stockTarget: stockTarget,
+    colorGroups: colorGroups, publicMaterial: publicMaterial, hexOf: hexOf, NEUTRAL_HEX: NEUTRAL_HEX,
+    SLICERS: SLICERS, parseCsv: parseCsv, profilesFromCsv: profilesFromCsv, profileRow: profileRow, productProfile: productProfile,
+    autoLinkProfiles: autoLinkProfiles, profileCandidates: profileCandidates, profileSummary: profileSummary, cleanProduct: cleanProduct,
+    mergeMakerProducts: mergeMakerProducts, makerIndex: makerIndex, makerKeyOf: makerKeyOf, itemName: itemName, addToEntry: addToEntry, entriesFor: entriesFor, newEntryId: newEntryId, stockTarget: stockTarget,
     brandName: brandName, productName: productName, entryLabel: entryLabel, DEFAULT_BRANDS: DEFAULT_BRANDS,
     evaluate: evaluate, libraryContext: libraryContext, customContext: customContext,
     validateRequest: validateRequest, trackingId: trackingId, newRequest: newRequest,

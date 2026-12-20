@@ -5,7 +5,7 @@
  * Bump VERSION when you change any file listed in SHELL so installed apps pick up the update.
  */
 'use strict';
-const VERSION = 'v4';
+const VERSION = 'v6';
 const CACHE = 'print-hub-' + VERSION;
 const SHELL = [
   './',

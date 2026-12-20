@@ -95,6 +95,18 @@
   }
 
   /* ======================= Demo backend ======================= */
+  /* Official manufacturer products and colors (manufacturer-colors.json). Colors are read from the file, never copied into the database. */
+  var Maker = window.PrintHubMaker = {
+    data: null, index: null, _p: null,
+    load: function () {
+      if (Maker.data) return Promise.resolve(Maker);
+      if (!Maker._p) Maker._p = (window.PRINTHUB_COLORS ? Promise.resolve(window.PRINTHUB_COLORS)
+        : fetch('manufacturer-colors.json', { cache: 'no-cache' }).then(function (r) { return r.ok ? r.json() : null; }))
+        .catch(function () { return null; })
+        .then(function (d) { if (d && d.brands) { Maker.data = d; Maker.index = Core.makerIndex(d); } else Maker._p = null; return Maker.data ? Maker : null; });
+      return Maker._p;
+    }
+  };
   function DemoBackend() {
     this.mode = 'demo';
     var raw = safeStore.get(LS_DB), db = null;
@@ -123,8 +135,29 @@
   };
   DemoBackend.prototype.adminCatalog = async function () {
     this._admin();
+    var mk = await Maker.load();
+    if (mk && Core.mergeMakerProducts(this.db, mk.data)) this._save();
+    await this._ensureProfiles();
     var d = this.db;
-    return clone(Object.assign({ settings: d.settings, library: d.library, printers: d.printers, materials: d.materials, brands: d.brands, products: d.products, reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) }, Core.adminStockView(d)));
+    return clone(Object.assign({ settings: d.settings, library: d.library, printers: d.printers, materials: d.materials, brands: d.brands, products: d.products, profileInfo: Core.profileSummary(d), reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) }, Core.adminStockView(d)));
+  };
+  DemoBackend.prototype._ensureProfiles = async function () {
+    if (this.db.profiles && this.db.profiles.rows && this.db.profiles.rows.length) return;
+    var csv = window.PRINTHUB_PROFILES_CSV;
+    if (!csv) { try { var r = await fetch('filament-profiles.csv'); if (r.ok) csv = await r.text(); } catch (e) { /* none shipped */ } }
+    var p = csv ? Core.profilesFromCsv(csv) : {};
+    if (p.rows) this.db.profiles = { at: new Date().toISOString(), file: 'filament-profiles.csv', rows: p.rows };
+    if (Core.autoLinkProfiles(this.db) || p.rows) this._save();
+  };
+  DemoBackend.prototype.profiles = async function () { this._admin(); await this._ensureProfiles(); return clone(this.db.profiles || { at: null, file: '', rows: [] }); };
+  DemoBackend.prototype.saveProfiles = async function (csv, file) {
+    this._admin();
+    var p = Core.profilesFromCsv(csv);
+    if (p.error) throw new Error(p.error);
+    this.db.profiles = { at: new Date().toISOString(), file: String(file || 'upload.csv').slice(0, 120), rows: p.rows };
+    var linked = Core.autoLinkProfiles(this.db);
+    this._save();
+    return { ok: true, count: p.rows.length, skipped: p.skipped, linked: linked, info: Core.profileSummary(this.db) };
   };
   DemoBackend.prototype.stockOp = async function (payload) {
     this._admin();
@@ -202,9 +235,10 @@
         if (it.website && !/^https?:\/\//i.test(it.website)) it.website = 'https://' + it.website;
         if (it.website && !/^https?:\/\/[^\s]+\.[^\s]+$/i.test(it.website)) throw new Error('Enter a valid website address.');
       } else {
-        it.variant = String(it.variant || 'Basic').trim().slice(0, 40) || 'Basic';
-        if (!(this.db.brands || []).some(function (b) { return b.id === it.brandId; })) throw new Error('Unknown brand.');
-        if (!this.db.materials.some(function (x) { return x.id === it.materialId; })) throw new Error('Unknown filament.');
+        var cp = Core.cleanProduct(it, this.db);
+        if (cp.error) throw new Error(cp.error);
+        Object.keys(it).forEach(function (k) { delete it[k]; });
+        Object.assign(it, cp.product);
       }
     }
     this.db[col] = this.db[col] || [];
@@ -254,7 +288,7 @@
       try { await FileDB.put(ids[i], base64ToBlob(emb[ids[i]].data, emb[ids[i]].type)); } catch (e) { /* skip */ }
     }
     var auth = this.db.auth;
-    this.db = { version: obj.version || 1, settings: obj.settings || this.db.settings, library: obj.library, printers: obj.printers, materials: obj.materials, brands: Array.isArray(obj.brands) ? obj.brands : undefined, products: Array.isArray(obj.products) ? obj.products : undefined, requests: obj.requests || [], files: obj.files || {}, auth: auth,
+    this.db = { version: obj.version || 1, settings: obj.settings || this.db.settings, library: obj.library, printers: obj.printers, materials: obj.materials, profiles: obj.profiles && Array.isArray(obj.profiles.rows) ? obj.profiles : undefined, brands: Array.isArray(obj.brands) ? obj.brands : undefined, products: Array.isArray(obj.products) ? obj.products : undefined, requests: obj.requests || [], files: obj.files || {}, auth: auth,
       stockOrders: obj.stockOrders || [], stockLog: obj.stockLog || [], devTickets: this.db.devTickets || [] };
     Core.migrate(this.db, window.PRINTHUB_SEED);
     this._save();
@@ -340,6 +374,8 @@
   ApiBackend.prototype.deleteItem = function (col, id) { return this._req('DELETE', 'api/admin/' + col + '/' + encodeURIComponent(id)); };
   ApiBackend.prototype.saveSettings = function (s) { return this._req('PUT', 'api/admin/settings', s); };
   ApiBackend.prototype.changePassword = function (cur, next) { return this._req('POST', 'api/admin/password', { current: cur, next: next }); };
+  ApiBackend.prototype.profiles = function () { return this._req('GET', 'api/admin/profiles'); };
+  ApiBackend.prototype.saveProfiles = function (csv, file) { return this._req('PUT', 'api/admin/profiles', { csv: csv, file: file }); };
   ApiBackend.prototype.stockOp = function (payload) { return this._req('POST', 'api/admin/stock', payload); };
   ApiBackend.prototype.hookKey = async function (rotate) { return (await this._req(rotate ? 'POST' : 'GET', 'api/admin/hook-key', rotate ? {} : undefined)).key; };
   ApiBackend.prototype.devTickets = function () { return this._req('GET', 'api/admin/dev-tickets'); };
@@ -2661,6 +2697,9 @@
   function openMatPage(id) { A.matPage = id; A.matTab = null; drawTab(); window.scrollTo(0, 0); }
 
   function tabFilament(box) {
+    var prod = A.prodPage ? (A.cat.products || []).filter(function (p) { return p.id === A.prodPage; })[0] : null;
+    if (!prod) A.prodPage = null;
+    if (prod) return productPage(box, prod);
     var base = A.matPage ? pageMats().filter(function (m) { return m.id === A.matPage; })[0] : null;
     if (!base) A.matPage = null;
     if (base) return materialPage(box, base);
@@ -2672,7 +2711,7 @@
         if (g === null || !(onHand > 0) || g >= low) return;
         var res = reserved[Core.stockKey(mt.id, cl)] || 0;
         lows.push(h('button', { class: 'stock-chip', type: 'button', title: 'Open ' + baseOf(mt).name, onclick: function () { openMatPage(baseOf(mt).id); } },
-          h('i', { class: 'sw', style: { background: cl.hex } }), mt.name + ' ' + cl.name, PH.spoolGauge(g),
+          swatch(cl.hex), mt.name + ' ' + cl.name, PH.spoolGauge(g),
           h('span', { class: 'amt ' + PH.stockTone(g) }, g <= 0 ? 'all reserved' : Core.fmtGrams(g) + (res ? ' · ' + Core.fmtGrams(res) + ' reserved' : ''))));
       });
     });
@@ -2702,6 +2741,7 @@
         h('span', { class: 'mono dim' }, 'Open ›')));
     });
     box.appendChild(h('div', { style: { marginTop: '12px' } }, h('button', { class: 'btn btn--sm', onclick: function () { editMaterial(null); } }, icon('plus'), 'New material type')));
+    profilesPanel(box);
     brandsPanel(box);
   }
 
@@ -2755,12 +2795,174 @@
     var e = x.entry, g = Core.colorGrams(e), low = g !== null && g > 0 && g < PH.lowLevel();
     var reserved = (A.cat.reserved || {})[Core.stockKey(x.mat.id, e)] || 0;
     var amt = g === null ? (e.inStock ? 'not tracked' : 'out') : g <= 0 ? '0 g' : Core.fmtGrams(g) + (low ? ' · LOW' : '');
-    return h('button', { class: 'entry-row', type: 'button', title: 'Edit ' + entryTitle(e) + ' ' + e.name, onclick: function () { entryModal(base, x); } },
-      h('i', { class: 'sw big', style: { background: e.hex } }),
+    var prod = e.productId ? productOf(e.productId) : null;
+    var rowBtn = h('button', { class: 'entry-row', type: 'button', title: 'Edit ' + entryTitle(e) + ' ' + e.name, onclick: function () { entryModal(base, x); } },
+      swatch(e.hex, 'big'),
       h('span', { class: 'grow' }, entryTitle(e), h('span', { class: 'dim' }, ' · ' + e.name),
         reserved ? h('span', { class: 'mono dim', style: { fontSize: '11.5px', marginLeft: '8px' } }, Core.fmtGrams(reserved) + ' reserved (all ' + x.mat.name + ' ' + e.name + ')') : null),
       PH.spoolGauge(g),
       h('span', { class: 'amt mono ' + PH.stockTone(g) }, amt));
+    return h('div', { class: 'entry-wrap' }, rowBtn,
+      prod ? h('button', { class: 'btn btn--sm', type: 'button', title: 'Open the product page', onclick: function () { openProduct(prod.id); } }, 'Product ›') : null);
+  }
+
+  /* ================= PRODUCT PAGE + SLICER PROFILES ================= */
+  function coreDb() { return { brands: A.cat.brands, products: A.cat.products, materials: A.cat.materials, profiles: A.profData }; }
+  async function loadProfiles(force) {
+    if (force || !A.profData) A.profData = await store().profiles();
+    return A.profData;
+  }
+  function openProduct(id) { A.prodPage = id; drawTab(); window.scrollTo(0, 0); }
+  function productStock(p) {
+    var out = [];
+    A.cat.materials.forEach(function (m) { (m.colors || []).forEach(function (e) { if (e.productId === p.id) out.push({ mat: m, entry: e }); }); });
+    return out;
+  }
+  function productVariantTab(p) { return p.variant || 'Basic'; }
+
+  function productPage(box, p) {
+    var brand = brandOf(p.brandId), base = A.cat.materials.filter(function (m) { return m.id === p.materialId; })[0] || { id: p.materialId, name: p.materialId };
+    var title = (brand ? brand.name + ' ' : '') + p.name;
+    box.appendChild(h('div', { class: 'crumbs mono' },
+      h('button', { class: 'linkish', type: 'button', onclick: function () { A.prodPage = null; A.matPage = null; drawTab(); } }, 'Filament'), h('span', { class: 'dim' }, '  ›  '),
+      h('button', { class: 'linkish', type: 'button', onclick: function () { A.prodPage = null; A.matPage = base.id; A.matTab = productVariantTab(p); drawTab(); } }, base.name), h('span', { class: 'dim' }, '  ›  '),
+      h('button', { class: 'linkish', type: 'button', onclick: function () { A.prodPage = null; A.matPage = base.id; A.matTab = productVariantTab(p); drawTab(); } }, productVariantTab(p)), h('span', { class: 'dim' }, '  ›  '), title));
+    var body = h('div'); box.appendChild(body);
+    var mine = p.id;
+    function draw() {
+      if (A.prodPage !== mine) return;
+      clear(body);
+      var db = coreDb(), links = Core.SLICERS.map(function (s) { return { s: s, st: Core.productProfile(db, p, s.id) }; });
+      var specRow = (links.filter(function (l) { return l.st.row; })[0] || {}).st;
+      var specFrom = specRow ? links.filter(function (l) { return l.st === specRow; })[0].s : null, sr = specRow && specRow.row;
+      function spec(label, val) { return h('div', { class: 'spec-row' }, h('span', { class: 'mono dim' }, label), h('span', null, val)); }
+      var range = sr && sr.tempRange ? ' (' + sr.tempRange.replace('-', '–') + ')' : '';
+
+      body.appendChild(h('div', { class: 'spread', style: { margin: '10px 0 18px' } },
+        h('div', { class: 'mat-name', style: { fontSize: '30px' } }, title),
+        h('div', { class: 'row' },
+          p.url ? h('a', { class: 'btn btn--sm', href: p.url, target: '_blank', rel: 'noopener noreferrer' }, 'Maker page ↗') : null,
+          p.dataSheet ? h('a', { class: 'btn btn--sm btn--hud', href: p.dataSheet, target: '_blank', rel: 'noopener noreferrer' }, 'Data sheet ↗') : null,
+          h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { productEditModal(p); } }, icon('edit'), p.dataSheet || p.photoUrl ? 'Edit links' : 'Add data sheet / photo'))));
+
+      body.appendChild(h('div', { class: 'prod-top' },
+        p.photoUrl ? h('img', { class: 'prod-photo', src: p.photoUrl, alt: title, referrerpolicy: 'no-referrer' })
+                   : h('button', { class: 'prod-photo prod-photo--empty mono', type: 'button', onclick: function () { productEditModal(p); } }, 'MAKER PHOTO', h('span', null, '+ add a photo link')),
+        h('div', { class: 'prod-specs' },
+          sr ? [spec('NOZZLE', sr.temp != null ? sr.temp + ' °C' + range : '—'), spec('TEXTURED PLATE', sr.plate != null ? sr.plate + ' °C' : '—'),
+                spec('DENSITY', sr.density != null ? sr.density + ' g/cm³' : '—'), spec('MAX FLOW', sr.flow != null ? sr.flow + ' mm³/s' : '—'),
+                h('div', { class: 'mono dim', style: { fontSize: '11.5px', marginTop: '10px' } }, 'Read from the ' + specFrom.label + ' profile list, not stored on the product.')]
+             : h('p', { class: 'hint', style: { margin: 0 } }, 'Link a slicer profile below to see its temperatures, density and flow here.'))));
+
+      body.appendChild(h('div', { class: 'mono dim', style: { margin: '22px 0 8px', letterSpacing: '0.12em', fontSize: '12px' } }, 'SELECT THIS PROFILE'));
+      links.forEach(function (l) {
+        var st = l.st, label = l.s.label.toUpperCase() + ' · ' + l.s.printer;
+        body.appendChild(h('div', { class: 'prof-row' },
+          h('span', { class: 'mono dim prof-label' }, label),
+          h('span', { class: 'grow' },
+            st.status === 'none' ? h('span', { class: 'dim' }, 'No profile linked')
+              : [h('span', { class: 'prof-name mono' }, st.name),
+                 st.row ? h('span', { class: 'prof-tag' }, st.row.source) : h('span', { class: 'prof-tag prof-tag--bad' }, 'Not in the latest profile list')]),
+          st.status !== 'none' ? h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { copyText(st.name); } }, icon('copy'), 'Copy') : null,
+          h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { profilePicker(p, l.s, draw); } }, st.status === 'none' ? 'Link a profile' : 'Change'),
+          st.status !== 'none' ? h('button', { class: 'btn btn--sm btn--danger', type: 'button', title: 'Unlink', onclick: async function () { await saveProductLinks(p, l.s.id, ''); draw(); } }, icon('trash')) : null));
+      });
+
+      var stock = productStock(p).sort(function (a, b) { return a.entry.name < b.entry.name ? -1 : 1; });
+      body.appendChild(h('div', { class: 'mono dim', style: { margin: '22px 0 8px', letterSpacing: '0.12em', fontSize: '12px' } }, 'STOCK BY COLOR'));
+      if (!stock.length) body.appendChild(h('p', { class: 'hint', style: { margin: 0 } }, 'None in stock. Use “Add filament” on the ' + base.name + ' page.'));
+      else body.appendChild(h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '8px' } }, stock.map(function (x) {
+        var g = Core.colorGrams(x.entry);
+        return h('button', { class: 'stock-chip', type: 'button', title: 'Edit ' + x.entry.name, onclick: function () { entryModal(base, x); } },
+          swatch(x.entry.hex), x.entry.name, h('span', { class: 'amt ' + PH.stockTone(g) }, g === null ? (x.entry.inStock ? 'not tracked' : 'out') : Core.fmtGrams(g)));
+      })));
+    }
+    draw();   // shows what we know now, then again once the profile list has loaded
+    loadProfiles().then(draw, draw);
+  }
+
+  async function saveProductLinks(p, slicerId, name) {
+    var q = clone(p); q.profiles = Object.assign({}, p.profiles || {});
+    if (name) q.profiles[slicerId] = name; else delete q.profiles[slicerId];
+    try { await store().saveItem('products', q); await reload(); }
+    catch (e) { toast(e.message, true); return; }
+    var fresh = (A.cat.products || []).filter(function (x) { return x.id === p.id; })[0]; if (fresh) { p.profiles = fresh.profiles; }
+  }
+
+  function profilePicker(p, s, done) {
+    var m = modal({ title: 'Link a ' + s.label + ' profile', eyebrow: brandOf(p.brandId) ? brandOf(p.brandId).name + ' ' + p.name : p.name, size: 'md', foot: true });
+    var ranked = Core.profileCandidates(coreDb(), p, s.id), cur = (p.profiles || {})[s.id] || '';
+    var search = h('input', { type: 'text', placeholder: 'Search ' + ranked.length + ' ' + s.label + ' profiles…', 'aria-label': 'Search profiles', autocomplete: 'off' });
+    var list = h('div', { class: 'prof-list', role: 'listbox' });
+    function draw() {
+      var q = search.value.trim().toLowerCase(), n = 0; clear(list);
+      ranked.forEach(function (r) {
+        if (q && (r.name + ' ' + r.brand + ' ' + r.type).toLowerCase().indexOf(q) === -1) return;
+        if (++n > 60) return;
+        list.appendChild(h('button', { class: 'prof-opt' + (r.name === cur ? ' on' : ''), type: 'button', role: 'option', onclick: async function () {
+          await saveProductLinks(p, s.id, r.name); m.close(); toast('Linked ' + r.name + '.'); done();
+        } },
+          h('span', { class: 'mono' }, r.name),
+          h('span', { class: 'mono dim', style: { fontSize: '11.5px' } }, [r.brand, r.type, r.source === 'Built-in' ? 'built-in' : 'custom', r.temp != null ? r.temp + ' °C' : '', r.note].filter(Boolean).join(' · '))));
+      });
+      if (!n) list.appendChild(h('p', { class: 'hint' }, ranked.length ? 'No profile matches that search.' : 'No ' + s.label + ' profiles loaded yet. Upload the list from the Filament page.'));
+      else if (n > 60) list.appendChild(h('p', { class: 'hint' }, 'Showing the 60 best matches. Type to narrow it down.'));
+    }
+    search.addEventListener('input', draw);
+    m.body.appendChild(h('div', { class: 'stack' }, search, h('p', { class: 'hint', style: { margin: 0 } }, 'Best matches first: same brand, similar name. Nothing is linked until you pick one.'), list));
+    m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
+    draw(); setTimeout(function () { search.focus(); }, 60);
+  }
+
+  function productEditModal(p) {
+    var m = modal({ title: 'Product links', eyebrow: (brandOf(p.brandId) ? brandOf(p.brandId).name + ' ' : '') + p.name, size: 'md', foot: true });
+    var ds = h('input', { type: 'url', maxlength: 500, value: p.dataSheet || '', placeholder: 'https://… (technical data sheet)' });
+    var ph = h('input', { type: 'url', maxlength: 500, value: p.photoUrl || '', placeholder: 'https://… (link to an image)' });
+    var mu = h('input', { type: 'url', maxlength: 500, value: p.url || '', placeholder: 'https://… (the maker’s product page)' });
+    var err = h('div', { class: 'form-error hidden' });
+    m.body.appendChild(h('div', { class: 'stack' },
+      h('label', { class: 'f' }, h('span', null, 'Data sheet link'), ds), h('label', { class: 'f' }, h('span', null, 'Photo link'), ph),
+      h('label', { class: 'f' }, h('span', null, 'Maker page link'), mu),
+      h('p', { class: 'hint', style: { margin: 0 } }, 'Paste a web address for each. Leave one blank to remove it.'), err));
+    m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
+    m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
+      var q = clone(p); q.dataSheet = ds.value.trim(); q.photoUrl = ph.value.trim(); q.url = mu.value.trim();
+      try { await store().saveItem('products', q); await reload(); m.close(); drawTab(); toast('Saved.'); }
+      catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
+    } }, 'Save'));
+    setTimeout(function () { ds.focus(); }, 60);
+  }
+
+  /* ---------- profile list upload + missing-profile flags (Filament overview) ---------- */
+  function profilesPanel(box) {
+    var info = A.cat.profileInfo || { count: {}, missing: [], unlinked: 0 };
+    var panel = h('div', { class: 'panel pad stack', style: { marginTop: '22px' } });
+    var file = h('input', { type: 'file', accept: '.csv,text/csv', class: 'hidden', 'aria-label': 'Profile list file' });
+    file.addEventListener('change', async function () {
+      var f = file.files && file.files[0]; if (!f) return;
+      try {
+        var out = await store().saveProfiles(await f.text(), f.name);
+        A.profData = null; await reload(); drawTab();
+        toast('Loaded ' + out.count + ' profiles' + (out.linked ? ', linked ' + out.linked + ' more product(s)' : '') + (out.info && out.info.missing.length ? '. ' + out.info.missing.length + ' linked profile(s) are missing from this list.' : '.'));
+      } catch (e) { toast(e.message, true); }
+      file.value = '';
+    });
+    var when = info.at ? ' · ' + (info.file || 'list') + ', ' + new Date(info.at).toLocaleDateString() : '';
+    panel.appendChild(h('div', { class: 'spread' }, h('h4', { style: { margin: 0 } }, 'Slicer profiles'),
+      h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { file.click(); } }, icon('file'), 'Upload profile list (CSV)')));
+    panel.appendChild(file);
+    panel.appendChild(h('p', { class: 'mono dim', style: { margin: 0, fontSize: '12.5px' } },
+      Core.SLICERS.map(function (s) { return s.label + ' (' + s.printer + '): ' + (info.count[s.id] || 0); }).join('   ·   ') + when));
+    panel.appendChild(h('p', { class: 'hint', style: { margin: 0 } }, 'Re-export your profile list whenever you change profiles in the slicers and upload it here. Products link to a profile by name only, and any link that is no longer in the list is flagged.'));
+    if (info.missing.length) {
+      panel.appendChild(h('div', { class: 'stock-alert' }, h('b', null, info.missing.length + ' linked profile' + (info.missing.length === 1 ? ' is' : 's are') + ' missing from the latest list'),
+        h('div', null, info.missing.slice(0, 12).map(function (x) {
+          var sl = Core.SLICERS.filter(function (s) { return s.id === x.slicer; })[0];
+          return h('button', { class: 'stock-chip', type: 'button', onclick: function () { openProduct(x.productId); } }, x.product, h('span', { class: 'amt dim' }, sl.label + ': ' + x.profile));
+        })), info.missing.length > 12 ? h('div', { class: 'mono dim', style: { fontSize: '12px' } }, '+ ' + (info.missing.length - 12) + ' more') : null));
+    }
+    if (info.unlinked) panel.appendChild(h('p', { class: 'hint', style: { margin: 0 } }, info.unlinked + ' product' + (info.unlinked === 1 ? '' : 's') + ' you have in stock ' + (info.unlinked === 1 ? 'has' : 'have') + ' no slicer profile linked yet. Open one with “Product ›” on its material page to link it.'));
+    box.appendChild(panel);
   }
 
   /* ---------- brands ---------- */
@@ -2815,7 +3017,8 @@
   }
 
   /* ---------- filament orders ---------- */
-  function matOptions(selected) { return A.cat.materials.map(function (mt) { return h('option', { value: mt.id, selected: mt.id === selected }, mt.name); }); }
+  function matLabel(mt) { var b = mt.baseId && A.cat.materials.filter(function (x) { return x.id === mt.baseId; })[0]; return b ? b.name + ' › ' + (mt.variantName || mt.name) : mt.name; }
+  function matOptions(selected) { return A.cat.materials.map(function (mt) { return h('option', { value: mt.id, selected: mt.id === selected }, matLabel(mt)); }); }
   function colorSelect(matSel, selected) {
     var cs = h('select', { 'aria-label': 'Color' });
     function fill() {
@@ -2846,8 +3049,8 @@
           var mt = A.cat.materials.filter(function (x) { return x.id === it.materialId; })[0];
           var col = mt ? Core.findColor(mt, Core.colorKey(it.color)) : null;
           var got = it.receivedGrams || 0;
-          return h('div', { class: 'order-item' }, h('i', { class: 'sw', style: { background: col ? col.hex : '#888' } }),
-            h('span', null, Core.fmtGrams(it.grams) + ' ' + (mt ? mt.name : it.materialId) + ' ' + it.color),
+          return h('div', { class: 'order-item' }, swatch(it.hex || (col && col.hex) || ''),
+            h('span', null, Core.fmtGrams(it.grams) + ' ' + Core.itemName({ materials: A.cat.materials, brands: A.cat.brands, products: A.cat.products }, it)),
             got >= it.grams ? h('span', { class: 'mono', style: { color: 'var(--green)', fontSize: '12px' } }, 'received') : got ? h('span', { class: 'mono dim', style: { fontSize: '12px' } }, Core.fmtGrams(got) + ' in so far') : null);
         });
         var raws = (o.unmatched || []).map(function (raw, idx) {
@@ -2879,31 +3082,6 @@
     }
     box.appendChild(panel);
   }
-  function logOrder() {
-    var m = modal({ title: 'Log a filament order', eyebrow: 'Filament', size: 'md', foot: true });
-    var ref = h('input', { type: 'text', maxlength: 40, placeholder: 'Order number (optional)' });
-    var rows = h('div', { class: 'stack', style: { gap: '8px' } });
-    function addRow() {
-      var ms = h('select', { 'aria-label': 'Filament' }, matOptions(A.cat.materials[0] && A.cat.materials[0].id));
-      var cs = colorSelect(ms);
-      var n = h('input', { type: 'number', min: 1, max: 50, value: 1, 'aria-label': 'Spools', style: { width: '80px' } });
-      var sz = h('select', { 'aria-label': 'Spool size', style: { width: 'auto' } }, [250, 500, 750, 1000, 2000, 3000].map(function (g) { return h('option', { value: g, selected: g === 1000 }, Core.fmtGrams(g)); }));
-      var row = h('div', { class: 'resolve-row' }, ms, cs, n, h('span', { class: 'mono dim' }, '×'), sz,
-        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Remove line', onclick: function () { row.remove(); } }, icon('trash')));
-      row._get = function () { return { materialId: ms.value, color: cs.value, spools: n.value, spoolGrams: sz.value }; };
-      rows.appendChild(row);
-    }
-    addRow();
-    m.body.appendChild(h('div', { class: 'stack' }, h('label', { class: 'f' }, h('span', null, 'Order number'), ref), h('span', { class: 'f-label' }, 'Filament ordered'), rows,
-      h('div', null, h('button', { class: 'btn btn--sm', type: 'button', onclick: addRow }, icon('plus'), 'Add line')),
-      h('p', { class: 'hint', style: { margin: 0 } }, 'It shows as "on order" until you mark it received, scan the spools in, or the delivery email arrives.')));
-    m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
-    m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
-      var items = Array.from(rows.children).map(function (r) { return r._get(); });
-      var out = await runStock({ op: 'order', ref: ref.value.trim(), items: items }, 'Order logged.');
-      if (out) m.close();
-    } }, 'Save order'));
-  }
   function pasteEmail() {
     var m = modal({ title: 'Paste an order email', eyebrow: 'Filament', size: 'md', foot: true });
     var subj = h('input', { type: 'text', placeholder: 'Subject line', maxlength: 300 });
@@ -2927,20 +3105,90 @@
     m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: function () { run(false); } }, 'Apply'));
   }
 
-  /* ---------- add / edit one stock entry: Brand → Product → Color & amount ---------- */
-  function entryModal(base0, orig) {
-    var edit = !!orig, e0 = orig ? orig.entry : null;
-    var pages = pageMats();
-    if (!pages.length) { toast('Add a material type first.', true); return; }
-    var st = { base: base0 || pages[0] };
-    var m = modal({ title: edit ? 'Edit filament' : 'Add filament', eyebrow: 'Filament', size: 'md', foot: true });
-    function hexOk(x) { return /^#[0-9a-f]{6}$/i.test(x || '') ? x : '#888888'; }
+  /* ---------- swatches: a blank hex shows a hatched chip, never a guessed color ---------- */
+  function swatch(hex, cls) {
+    return h('i', { class: 'sw' + (cls ? ' ' + cls : '') + (hex ? '' : ' nohex'), title: hex ? '' : 'The maker publishes no hex for this color', style: hex ? { background: hex } : {} });
+  }
 
-    // material (only when adding from the overview)
+  /* ---------- color dropdown with swatches (a plain <select> cannot show them) ---------- */
+  function colorDropdown(onPick) {
+    var items = [], isOpen = false;
+    var label = h('span', { class: 'cdd-label' }, h('span', null, 'Choose a color…'));
+    var btn = h('button', { type: 'button', class: 'cdd-btn', 'aria-haspopup': 'listbox', 'aria-expanded': 'false' }, label, h('span', { class: 'dim', 'aria-hidden': 'true' }, '▾'));
+    var search = h('input', { type: 'text', class: 'cdd-search', placeholder: 'Search colors…', 'aria-label': 'Search colors', autocomplete: 'off' });
+    var list = h('div', { class: 'cdd-list', role: 'listbox' });
+    var panel = h('div', { class: 'cdd-panel hidden' }, search, list);
+    var wrap = h('div', { class: 'cdd' }, btn, panel);
+    function optBtn(o, custom) {
+      var b = h('button', { type: 'button', role: 'option', class: 'cdd-opt' + (custom ? ' cdd-custom' : '') },
+        custom ? h('span', null, 'Custom color…') : [swatch(o.hex), h('span', null, o.color), o.maker_code ? h('span', { class: 'code mono' }, o.maker_code) : null]);
+      b.addEventListener('click', function () { close(); onPick(custom ? { custom: true } : o); });
+      return b;
+    }
+    function draw() {
+      var q = search.value.trim().toLowerCase(), n = 0;
+      clear(list);
+      items.forEach(function (o) {
+        if (q && o.color.toLowerCase().indexOf(q) === -1 && String(o.maker_code || '').toLowerCase().indexOf(q) === -1) return;
+        n++; list.appendChild(optBtn(o, false));
+      });
+      if (!n) list.appendChild(h('div', { class: 'cdd-empty' }, 'No color matches “' + search.value.trim() + '”.'));
+      list.appendChild(optBtn(null, true));
+      search.classList.toggle('hidden', items.length < 9);
+    }
+    function onDoc(e) { if (!wrap.contains(e.target)) close(); }
+    function open() { if (isOpen) return; isOpen = true; panel.classList.remove('hidden'); btn.setAttribute('aria-expanded', 'true'); search.value = ''; draw(); document.addEventListener('click', onDoc, true); setTimeout(function () { (items.length >= 9 ? search : list.firstChild || btn).focus(); }, 0); }
+    function close() { if (!isOpen) return; isOpen = false; panel.classList.add('hidden'); btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('click', onDoc, true); }
+    btn.addEventListener('click', function () { isOpen ? close() : open(); });
+    search.addEventListener('input', draw);
+    wrap.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && isOpen) { e.stopPropagation(); e.preventDefault(); close(); btn.focus(); return; }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !isOpen && e.target === btn) { e.preventDefault(); open(); return; }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        var opts = list.children.filter ? list.children.filter(function (n) { return n.tagName === 'BUTTON'; }) : [].slice.call(list.querySelectorAll('button'));
+        var at = opts.indexOf(document.activeElement), next = e.key === 'ArrowDown' ? Math.min(opts.length - 1, at + 1) : Math.max(0, at - 1);
+        if (opts[next]) { e.preventDefault(); opts[next].focus(); }
+      }
+    });
+    return {
+      el: wrap,
+      setItems: function (arr) { items = arr || []; if (isOpen) draw(); },
+      setValue: function (o) {
+        clear(label);
+        if (!o) label.appendChild(h('span', null, 'Choose a color…'));
+        else if (o.custom) label.appendChild(h('span', null, 'Custom color…'));
+        else { label.appendChild(swatch(o.hex)); label.appendChild(h('span', null, o.color)); if (o.maker_code) label.appendChild(h('span', { class: 'mono dim' }, o.maker_code)); }
+      },
+      close: close
+    };
+  }
+
+  /* a CF/GF product with no variant material yet gets one (e.g. PETG-CF), marked abrasive, so its stock can never be
+   * handed to a plain PETG request. It runs on no printer until you enable it under Fleet. */
+  async function ensureTarget(base, variant) {
+    var t = Core.stockTarget(A.cat.materials, base.id, variant);
+    if (t && t.id !== base.id) return t;
+    var v = String(variant || '').trim();
+    if (/^(cf|gf)$/i.test(v) && !base.abrasive) {
+      var nm = base.name + '-' + v.toUpperCase(), id = slug(nm) || 'variant', n = 2;
+      while (A.cat.materials.some(function (x) { return x.id === id; })) id = slug(nm) + n++;
+      var mt = await store().saveItem('materials', { id: id, name: nm, fullName: (base.fullName || base.name) + ' ' + v.toUpperCase(), description: '', density: base.density || 1.24,
+        nozzleTemp: base.nozzleTemp, bedTemp: base.bedTemp, enclosure: !!base.enclosure, abrasive: true, flexible: false, baseId: base.id, variantName: v.toUpperCase(), colors: [] });
+      A.cat.materials.push(mt);
+      A.madeVariant = mt;
+      return mt;
+    }
+    return base;
+  }
+
+  /* ---------- Brand → Product → Color picker, shared by Add filament and Log order ---------- */
+  var pickerSeq = 0;
+  function filamentPicker(opts) {
+    var edit = !!opts.edit, e0 = opts.entry || null, orig = opts.orig || null, pages = pageMats(), seq = ++pickerSeq, tok = 0;
+    var st = { base: opts.base || pages[0], official: null };
     var matSel = h('select', { 'aria-label': 'Material' }, pages.map(function (mt) { return h('option', { value: mt.id }, mt.name); }));
     matSel.value = st.base.id;
 
-    // 1 · brand
     var brandSel = h('select', { 'aria-label': 'Brand' });
     var nbName = h('input', { type: 'text', maxlength: 60, placeholder: 'Brand name' });
     var nbSite = h('input', { type: 'text', maxlength: 200, placeholder: 'https://…' });
@@ -2953,19 +3201,19 @@
       brandSel.value = sel || '';
     }
 
-    // 2 · product
     var prodSel = h('select', { 'aria-label': 'Product' });
     var npName = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. PLA Matte' });
-    var npVar = h('input', { type: 'text', maxlength: 40, list: 'variant-hints', value: 'Basic', placeholder: 'Basic, Matte, Silk+, CF…' });
+    var npVar = h('input', { type: 'text', maxlength: 40, list: 'variant-hints-' + seq, value: 'Basic', placeholder: 'Basic, Matte, Silk+, CF…' });
     var npBox = h('div', { class: 'grid-2 hidden' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'New product'), npName), h('label', { class: 'f' }, h('span', null, 'Variant tab'), npVar));
     var note = h('div', { class: 'hint', style: { marginTop: '8px' } });
-    var hints = h('datalist', { id: 'variant-hints' }, VARIANT_HINTS.map(function (v) { return h('option', { value: v }); }));
+    var hints = h('datalist', { id: 'variant-hints-' + seq }, VARIANT_HINTS.map(function (v) { return h('option', { value: v }); }));
+    function prodLabel(p) { return p.name + (p.variant && p.variant !== 'Basic' && p.name.toLowerCase().indexOf(p.variant.toLowerCase()) === -1 ? ' · ' + p.variant : ''); }
     function fillProducts(sel) {
       clear(prodSel);
       var bid = brandSel.value, real = bid && bid !== '__new';
       prodSel.appendChild(h('option', { value: '' }, real ? (edit ? '(no product chosen)' : 'Choose a product…') : bid === '__new' ? 'Add the new brand’s product below' : 'Choose a brand first'));
       if (real) (A.cat.products || []).filter(function (p) { return p.brandId === bid && p.materialId === st.base.id; }).sort(byName)
-        .forEach(function (p) { prodSel.appendChild(h('option', { value: p.id }, p.name + (p.variant && p.variant !== 'Basic' ? ' · ' + p.variant : ''))); });
+        .forEach(function (p) { prodSel.appendChild(h('option', { value: p.id }, prodLabel(p))); });
       if (bid) prodSel.appendChild(h('option', { value: '__new' }, '+ New product…'));
       prodSel.value = bid === '__new' ? '__new' : (sel || '');
       prodSel.disabled = !bid || bid === '__new';
@@ -2975,19 +3223,105 @@
       if (prodSel.value === '__new') return npVar.value.trim() || 'Basic';
       var p = productOf(prodSel.value); return p ? (p.variant || 'Basic') : null;
     }
+
+    // color: official list (dropdown) or typed
+    var cName = h('input', { type: 'text', maxlength: 40, value: e0 ? e0.name : '', placeholder: 'e.g. Charcoal', 'aria-label': 'Color name' });
+    var startHex = e0 && /^#[0-9a-f]{6}$/i.test(e0.hex || '') ? e0.hex : '';
+    var cPick = h('input', { type: 'color', value: startHex || '#888888', 'aria-label': 'Color' });
+    var cHex = h('input', { type: 'text', maxlength: 7, class: 'mono', value: startHex, placeholder: 'no hex', 'aria-label': 'Hex color', style: { width: '96px' } });
+    var cNote = h('div', { class: 'hint', style: { margin: 0 } });
+    var dd = colorDropdown(pickColor);
+    var ddBox = h('div', { class: 'hidden' }, dd.el);
+    function setHexNote() { cNote.textContent = st.official && !st.official.hex ? 'The maker publishes no hex for this color, so the swatch stays blank until you set one.' : ''; }
+    function pickColor(o) {
+      if (o.custom) { st.official = null; dd.setValue({ custom: true }); setHexNote(); cName.focus(); return; }
+      st.official = o; dd.setValue(o);
+      cName.value = o.color; cHex.value = o.hex || ''; if (o.hex) cPick.value = o.hex;
+      setHexNote();
+    }
+    cPick.addEventListener('input', function () { cHex.value = cPick.value.toUpperCase(); });
+    cHex.addEventListener('input', function () { if (/^#[0-9a-f]{6}$/i.test(cHex.value)) cPick.value = cHex.value; });
+    cName.addEventListener('input', function () { if (st.official && cName.value.trim() !== st.official.color) { st.official = null; dd.setValue({ custom: true }); setHexNote(); } });
+
+    async function refreshColors() {
+      var mine = ++tok, p = (prodSel.value && prodSel.value !== '__new') ? productOf(prodSel.value) : null, list = [], why = '';
+      if (p && p.makerKey) {
+        var mk = await PrintHubMaker.load();
+        var rec = mk && mk.index[p.makerKey];
+        if (rec) list = rec.colors; else why = 'The official color list could not be loaded, so type the color.';
+      } else if (p) why = 'No official color list for this product, so type the color.';
+      if (mine !== tok) return;
+      ddBox.classList.toggle('hidden', !list.length);
+      dd.setItems(list);
+      var nm = cName.value.trim().toLowerCase(), hit = nm ? list.filter(function (c) { return c.color.toLowerCase() === nm; })[0] : null;
+      if (hit) { st.official = hit; dd.setValue(hit); }
+      else if (st.official && list.indexOf(st.official) !== -1) dd.setValue(st.official);
+      else { st.official = null; dd.setValue(nm && list.length ? { custom: true } : null); }
+      cNote.textContent = why; if (!why) setHexNote();
+    }
     function refresh() {
       nbBox.classList.toggle('hidden', brandSel.value !== '__new');
       npBox.classList.toggle('hidden', prodSel.value !== '__new');
       var v = chosenVariant();
       note.textContent = v ? 'This goes in the “' + v + '” tab on the ' + st.base.name + ' page.' : (edit && prodSel.value === '' && brandSel.value ? '' : 'The product sets which tab it appears under.');
+      refreshColors();
     }
+    function resetOfficial() { if (st.official) { st.official = null; cName.value = ''; cHex.value = ''; dd.setValue(null); } }
+    brandSel.addEventListener('change', function () { resetOfficial(); fillProducts(''); });
+    prodSel.addEventListener('change', function () { resetOfficial(); refresh(); });
+    npVar.addEventListener('input', refresh);
+    matSel.addEventListener('change', function () { st.base = pages.filter(function (x) { return x.id === matSel.value; })[0]; resetOfficial(); fillProducts(''); });
 
-    // 3 · color & amount
-    var cName = h('input', { type: 'text', maxlength: 40, value: e0 ? e0.name : '', placeholder: 'e.g. Charcoal' });
-    var cPick = h('input', { type: 'color', value: hexOk(e0 && e0.hex), 'aria-label': 'Color' });
-    var cHex = h('input', { type: 'text', maxlength: 7, class: 'mono', value: hexOk(e0 && e0.hex), 'aria-label': 'Hex color', style: { width: '96px' } });
-    cPick.addEventListener('input', function () { cHex.value = cPick.value.toUpperCase(); });
-    cHex.addEventListener('input', function () { if (/^#[0-9a-f]{6}$/i.test(cHex.value)) cPick.value = cHex.value; });
+    var el = h('div', { class: 'stack-lg' },
+      (!opts.base && !edit) ? h('label', { class: 'f' }, h('span', null, 'Material'), matSel) : null,
+      h('div', { class: 'editor-section' }, h('h4', null, '1 · Brand'), h('div', { class: 'stack' }, brandSel, nbBox)),
+      h('div', { class: 'editor-section' }, h('h4', null, '2 · Product'), h('div', { class: 'stack' }, prodSel, npBox), note),
+      h('div', { class: 'editor-section' }, h('h4', null, '3 · Color & amount'),
+        h('div', { class: 'stack' }, ddBox, h('div', { class: 'row' }, cPick, h('div', { style: { flex: 1, minWidth: '140px' } }, cName), cHex), cNote, opts.amountEl || null)),
+      hints);
+    fillBrands(e0 ? e0.brandId || '' : '');
+    fillProducts(e0 ? e0.productId || '' : '');
+
+    function check() {
+      var errs = [], bid = brandSel.value, pid = prodSel.value, nbn = nbName.value.trim();
+      if (!cName.value.trim()) errs.push('Enter the color name.');
+      if (bid === '__new') {
+        if (!nbn) errs.push('Enter the new brand’s name.');
+        else if ((A.cat.brands || []).some(function (b) { return b.name.toLowerCase() === nbn.toLowerCase(); })) errs.push('That brand already exists. Pick it from the list.');
+      } else if (!bid && !edit) errs.push('Choose a brand.');
+      if (bid && pid === '__new') {
+        var pn = npName.value.trim().toLowerCase();
+        if (!pn) errs.push('Enter the new product’s name.');
+        else if ((A.cat.products || []).some(function (p) { return p.brandId === bid && p.materialId === st.base.id && p.name.toLowerCase() === pn; })) errs.push('That product already exists for this brand. Pick it from the list.');
+      }
+      else if (bid && bid !== '__new' && !pid && !edit) errs.push('Choose a product.');
+      return errs;
+    }
+    async function commit() {
+      var bid = brandSel.value, pid = prodSel.value, brandId = bid === '__new' ? '' : bid;
+      if (bid === '__new') {
+        var nb = await store().saveItem('brands', { id: uniqueBrandId(nbName.value.trim()), name: nbName.value.trim(), website: nbSite.value.trim() });
+        brandId = nb.id; (A.cat.brands = A.cat.brands || []).push(nb);
+      }
+      var productId = '', variant = null;
+      if (brandId && pid === '__new') {
+        var np = await store().saveItem('products', { brandId: brandId, name: npName.value.trim(), materialId: st.base.id, variant: npVar.value.trim() || 'Basic' });
+        productId = np.id; variant = np.variant || 'Basic'; (A.cat.products = A.cat.products || []).push(np);
+      } else if (pid) { productId = pid; variant = (productOf(pid) || {}).variant || 'Basic'; }
+      var target = productId ? await ensureTarget(st.base, variant) : (edit && orig ? orig.mat : st.base);
+      var hex = /^#[0-9a-f]{6}$/i.test(cHex.value.trim()) ? cHex.value.trim().toUpperCase() : '';
+      var name = cName.value.trim();
+      var code = st.official ? (st.official.maker_code || '') : (e0 && e0.makerCode && e0.name.toLowerCase() === name.toLowerCase() ? e0.makerCode : '');
+      return { brandId: brandId, productId: productId, variant: variant, target: target, base: st.base, color: { name: name, hex: hex, makerCode: code } };
+    }
+    return { el: el, st: st, check: check, commit: commit, focus: function () { (edit ? cName : (!opts.base ? matSel : brandSel)).focus(); } };
+  }
+
+  /* ---------- add / edit one stock entry ---------- */
+  function entryModal(base0, orig) {
+    var edit = !!orig, e0 = orig ? orig.entry : null;
+    if (!pageMats().length) { toast('Add a material type first.', true); return; }
+    var m = modal({ title: edit ? 'Edit filament' : 'Add filament', eyebrow: 'Filament', size: 'md', foot: true });
     var spools = h('input', { type: 'number', min: 1, max: 50, step: 1, value: 1, 'aria-label': 'Spools', style: { width: '84px' } });
     var size = h('select', { 'aria-label': 'Spool size', style: { width: 'auto' } }, [250, 500, 750, 1000, 2000, 3000].map(function (g) { return h('option', { value: g, selected: g === 1000 }, Core.fmtGrams(g)); }));
     size.value = '1000';
@@ -3005,22 +3339,10 @@
             h('button', { class: 'btn btn--sm btn--danger', type: 'button', onclick: function () { gramsIn.value = 0; } }, 'Empty')),
           h('p', { class: 'hint', style: { margin: 0 } }, 'At 0 g it moves to “Colors used before”. Leave blank to stop tracking grams for this entry.'))
       : h('div', { class: 'row' }, spools, h('span', { class: 'mono dim' }, 'spool(s) ×'), size, total);
-
+    var pk = filamentPicker({ base: base0, edit: edit, entry: e0, orig: orig, amountEl: amount });
     var err = h('div', { class: 'form-error hidden' });
-    brandSel.addEventListener('change', function () { fillProducts(''); });
-    prodSel.addEventListener('change', refresh); npVar.addEventListener('input', refresh);
-    matSel.addEventListener('change', function () { st.base = pages.filter(function (x) { return x.id === matSel.value; })[0]; fillProducts(''); });
-
-    m.body.appendChild(h('div', { class: 'stack-lg' },
-      (!base0 && !edit) ? h('label', { class: 'f' }, h('span', null, 'Material'), matSel) : null,
-      h('div', { class: 'editor-section' }, h('h4', null, '1 · Brand'), h('div', { class: 'stack' }, brandSel, nbBox)),
-      h('div', { class: 'editor-section' }, h('h4', null, '2 · Product'), h('div', { class: 'stack' }, prodSel, npBox), note),
-      h('div', { class: 'editor-section' }, h('h4', null, '3 · Color & amount'),
-        h('div', { class: 'stack' }, h('div', { class: 'row' }, cPick, h('div', { style: { flex: 1, minWidth: '140px' } }, cName), cHex), amount)),
-      hints, err));
-    fillBrands(e0 ? e0.brandId || '' : '');
-    fillProducts(e0 ? e0.productId || '' : '');
-    if (!edit && !base0 && pages.length > 1) matSel.focus(); else setTimeout(function () { (edit ? cName : brandSel).focus(); }, 60);
+    m.body.appendChild(h('div', { class: 'stack-lg' }, pk.el, err));
+    setTimeout(function () { pk.focus(); }, 60);
 
     if (edit) m.foot.appendChild(h('button', { class: 'btn btn--danger', style: { marginRight: 'auto' }, onclick: async function () {
       if (!(await confirmBox('Remove ' + entryTitle(e0) + ' · ' + e0.name + ' from stock?', 'Remove', true))) return;
@@ -3032,15 +3354,7 @@
     m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
     m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
       err.classList.add('hidden');
-      var errs = [], name = cName.value.trim(), bid = brandSel.value, pid = prodSel.value, grams = null;
-      if (!name) errs.push('Enter the color name.');
-      var nbn = nbName.value.trim(), npn = npName.value.trim();
-      if (bid === '__new') {
-        if (!nbn) errs.push('Enter the new brand’s name.');
-        else if ((A.cat.brands || []).some(function (b) { return b.name.toLowerCase() === nbn.toLowerCase(); })) errs.push('That brand already exists. Pick it from the list.');
-      } else if (!bid && !edit) errs.push('Choose a brand.');
-      if (bid && pid === '__new') { if (!npn) errs.push('Enter the new product’s name.'); }
-      else if (bid && bid !== '__new' && !pid && !edit) errs.push('Choose a product.');
+      var errs = pk.check(), grams = null;
       if (edit) {
         var gv = String(gramsIn.value).trim();
         if (gv !== '') { grams = Math.round(parseFloat(gv)); if (!(grams >= 0)) errs.push('Grams on hand must be 0 or more.'); }
@@ -3050,25 +3364,18 @@
       }
       if (errs.length) { err.textContent = errs.join(' '); err.classList.remove('hidden'); return; }
       try {
-        var brandId = bid === '__new' ? '' : bid;
-        if (bid === '__new') {
-          var nb = await store().saveItem('brands', { id: uniqueBrandId(nbn), name: nbn, website: nbSite.value.trim() }); brandId = nb.id;
-        }
-        var productId = '', variant = null;
-        if (brandId && pid === '__new') {
-          var np = await store().saveItem('products', { brandId: brandId, name: npn, materialId: st.base.id, variant: npVar.value.trim() || 'Basic' });
-          productId = np.id; variant = np.variant || 'Basic';
-        } else if (pid) { productId = pid; variant = (productOf(pid) || {}).variant || 'Basic'; }
-        var target = productId ? (Core.stockTarget(A.cat.materials, st.base.id, variant) || st.base) : (edit ? orig.mat : st.base);
-        var entry = { id: e0 ? e0.id : Core.newEntryId(), name: name, hex: /^#[0-9a-f]{6}$/i.test(cHex.value) ? cHex.value.toUpperCase() : '#888888', brandId: brandId, productId: productId };
+        A.madeVariant = null;
+        var r = await pk.commit(), base = r.base, target = r.target;
+        var entry = { id: e0 ? e0.id : Core.newEntryId(), name: r.color.name, hex: r.color.hex, brandId: r.brandId, productId: r.productId };
+        if (r.color.makerCode) entry.makerCode = r.color.makerCode;
         if (e0 && e0.aliases) entry.aliases = e0.aliases;
-        if (target.id === st.base.id) entry.variant = variant || (e0 && e0.variant) || 'Basic';
+        if (target.id === base.id) entry.variant = r.variant || (e0 && e0.variant) || 'Basic';
         if (grams === null) entry.inStock = true; else { entry.grams = grams; entry.inStock = grams > 0; }
         var merged = false;
         if (!edit) {
           var t = clone(target);
-          var dup = t.colors.filter(function (c) { return (c.brandId || '') === brandId && (c.productId || '') === productId && Core.colorKey(c) === Core.colorKey(entry); })[0];
-          if (dup) { dup.grams = (Core.colorGrams(dup) || 0) + grams; dup.inStock = true; merged = true; } else t.colors.push(entry);
+          var dup = t.colors.filter(function (c) { return (c.brandId || '') === r.brandId && (c.productId || '') === r.productId && Core.colorKey(c) === Core.colorKey(entry); })[0];
+          if (dup) { dup.grams = (Core.colorGrams(dup) || 0) + grams; dup.inStock = true; if (!dup.hex && entry.hex) dup.hex = entry.hex; merged = true; } else t.colors.push(entry);
           await store().saveItem('materials', t);
         } else if (target.id === orig.mat.id) {
           var t1 = clone(orig.mat); t1.colors = t1.colors.map(function (c) { return c.id === e0.id ? entry : c; });
@@ -3079,9 +3386,56 @@
           await store().saveItem('materials', t2); await store().saveItem('materials', o2);
         }
         await reload(); m.close(); drawTab();
-        toast(edit ? 'Saved.' : merged ? 'Added to the existing ' + entryTitle(entry) + ' · ' + name + ' stock.' : entryTitle(entry) + ' · ' + name + ' added.');
+        toast((A.madeVariant ? 'Created ' + A.madeVariant.name + ' as its own material (abrasive), so it is never used for plain ' + base.name + ' requests. Turn it on for a hardened-nozzle printer under Fleet. ' : '') +
+          (edit ? 'Saved.' : merged ? 'Added to the existing ' + entryTitle(entry) + ' · ' + entry.name + ' stock.' : entryTitle(entry) + ' · ' + entry.name + ' added.'));
       } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
     } }, edit ? 'Save' : 'Add to stock'));
+  }
+
+  function logOrder() {
+    if (!pageMats().length) { toast('Add a material type first.', true); return; }
+    var m = modal({ title: 'Log a filament order', eyebrow: 'Filament', size: 'md', foot: true });
+    var ref = h('input', { type: 'text', maxlength: 40, placeholder: 'Order number (optional)' });
+    var rows = h('div', { class: 'stack', style: { gap: '14px' } });
+    var err = h('div', { class: 'form-error hidden' });
+    function addRow() {
+      var n = h('input', { type: 'number', min: 1, max: 50, value: 1, 'aria-label': 'Spools', style: { width: '84px' } });
+      var sz = h('select', { 'aria-label': 'Spool size', style: { width: 'auto' } }, [250, 500, 750, 1000, 2000, 3000].map(function (g) { return h('option', { value: g, selected: g === 1000 }, Core.fmtGrams(g)); }));
+      sz.value = '1000';
+      var tot = h('span', { class: 'mono' });
+      function showTot() { tot.textContent = '= ' + Core.fmtGrams((parseInt(n.value, 10) || 0) * parseInt(sz.value, 10)); }
+      n.addEventListener('input', showTot); sz.addEventListener('change', showTot); showTot();
+      var pk = filamentPicker({ base: null, amountEl: h('div', { class: 'row' }, n, h('span', { class: 'mono dim' }, 'spool(s) ×'), sz, tot) });
+      var row = h('div', { class: 'order-line' }, pk.el,
+        h('button', { class: 'btn btn--sm btn--danger', type: 'button', style: { marginTop: '10px' }, onclick: function () { row.remove(); } }, icon('trash'), 'Remove this line'));
+      row._pk = pk; row._amount = function () { var s = parseInt(n.value, 10); return s >= 1 ? s * parseInt(sz.value, 10) : 0; };
+      rows.appendChild(row);
+    }
+    addRow();
+    m.body.appendChild(h('div', { class: 'stack' }, h('label', { class: 'f' }, h('span', null, 'Order number'), ref), h('span', { class: 'f-label' }, 'Filament ordered'), rows,
+      h('div', null, h('button', { class: 'btn btn--sm', type: 'button', onclick: addRow }, icon('plus'), 'Add line')),
+      h('p', { class: 'hint', style: { margin: 0 } }, 'It shows as “on order” until you mark it received, scan the spools in, or the delivery email arrives. The color is added to stock when it arrives.'), err));
+    m.foot.appendChild(h('button', { class: 'btn', onclick: function () { m.close(); } }, 'Cancel'));
+    m.foot.appendChild(h('button', { class: 'btn btn--primary', onclick: async function () {
+      err.classList.add('hidden');
+      var lines = Array.from(rows.children), errs = [];
+      if (!lines.length) errs.push('Add at least one line.');
+      lines.forEach(function (r, i) {
+        var e = r._pk.check(); if (!r._amount()) e.push('Enter how many spools.');
+        if (e.length) errs.push((lines.length > 1 ? 'Line ' + (i + 1) + ': ' : '') + e.join(' '));
+      });
+      if (errs.length) { err.textContent = errs.join(' '); err.classList.remove('hidden'); return; }
+      try {
+        var items = [];
+        for (var i = 0; i < lines.length; i++) {
+          var r = await lines[i]._pk.commit();
+          items.push({ materialId: r.target.id, color: r.color.name, grams: lines[i]._amount(), brandId: r.brandId, productId: r.productId,
+            variant: r.target.id === r.base.id ? (r.variant || '') : '', hex: r.color.hex, makerCode: r.color.makerCode });
+        }
+        var out = await runStock({ op: 'order', ref: ref.value.trim(), items: items }, 'Order logged.');
+        if (out) m.close();
+      } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
+    } }, 'Save order'));
   }
 
   function editMaterial(orig) {

@@ -41,6 +41,24 @@ db.files = db.files || {};
 db.auth = db.auth || {};
 Core.migrate(db, SEED);
 db.requests = db.requests || [];
+// Official manufacturer products (and their color lists) ship in manufacturer-colors.json next to server.js.
+function mergeMaker() {
+  try {
+    const maker = JSON.parse(fs.readFileSync(path.join(PUBLIC_DIR, 'manufacturer-colors.json'), 'utf8'));
+    return Core.mergeMakerProducts(db, maker);
+  } catch (e) { console.warn('manufacturer-colors.json not loaded:', e.message); return false; }
+}
+mergeMaker();
+// Slicer profile list. Re-upload it from the Filament page whenever your slicer profiles change.
+function loadDefaultProfiles() {
+  if (db.profiles && db.profiles.rows && db.profiles.rows.length) return;
+  try {
+    const parsed = Core.profilesFromCsv(fs.readFileSync(path.join(PUBLIC_DIR, 'filament-profiles.csv'), 'utf8'));
+    if (parsed.rows) db.profiles = { at: new Date().toISOString(), file: 'filament-profiles.csv', rows: parsed.rows };
+  } catch (e) { /* no default list shipped: fine */ }
+}
+loadDefaultProfiles();
+Core.autoLinkProfiles(db);
 
 function hashPassword(pw, salt) {
   salt = salt || crypto.randomBytes(16).toString('hex');
@@ -157,7 +175,7 @@ async function serveStatic(req, res, pathname) {
     const ext = path.extname(file).toLowerCase();
     // Code and pages are always revalidated (cheap 304 when unchanged) so a deploy reaches everyone at once.
     const etag = 'W/"' + st.size + '-' + Math.floor(st.mtimeMs) + '"';
-    const cc = (['.html', '.webmanifest', '.js', '.css'].indexOf(ext) !== -1) ? 'no-cache' : 'public, max-age=300';
+    const cc = (['.html', '.webmanifest', '.js', '.css', '.json'].indexOf(ext) !== -1) ? 'no-cache' : 'public, max-age=300';
     if (req.headers['if-none-match'] === etag) { res.writeHead(304, Object.assign({ ETag: etag, 'Cache-Control': cc }, SECURITY_HEADERS)); return res.end(); }
     res.writeHead(200, Object.assign({
       'Content-Type': MIME[ext] || 'application/octet-stream',
@@ -419,7 +437,18 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true });
   }
   if (p === '/api/admin/me') return send(res, 200, { ok: true, defaultPassword: !!db.auth.generated });
-  if (p === '/api/admin/catalog') return send(res, 200, Object.assign({ settings: db.settings, library: db.library, printers: db.printers, materials: db.materials, brands: db.brands, products: db.products, reserved: Core.computeReserved(db), onOrder: Core.onOrderMap(db) }, Core.adminStockView(db)));
+  if (p === '/api/admin/catalog') return send(res, 200, Object.assign({ settings: db.settings, library: db.library, printers: db.printers, materials: db.materials, brands: db.brands, products: db.products, profileInfo: Core.profileSummary(db), reserved: Core.computeReserved(db), onOrder: Core.onOrderMap(db) }, Core.adminStockView(db)));
+  if (p === '/api/admin/profiles' && m === 'GET') return send(res, 200, db.profiles || { at: null, file: '', rows: [] });
+  if (p === '/api/admin/profiles' && m === 'PUT') {
+    const body = await readJson(req, 2 * 1024 * 1024);
+    if (!body || typeof body.csv !== 'string') return fail(res, 400, 'Send the profile list as CSV text.');
+    const parsed = Core.profilesFromCsv(body.csv);
+    if (parsed.error) return fail(res, 400, parsed.error);
+    db.profiles = { at: new Date().toISOString(), file: String(body.file || 'upload.csv').slice(0, 120), rows: parsed.rows };
+    const linked = Core.autoLinkProfiles(db);
+    await save();
+    return send(res, 200, { ok: true, count: parsed.rows.length, skipped: parsed.skipped, linked, info: Core.profileSummary(db) });
+  }
   if (p === '/api/admin/stock' && m === 'POST') {
     const b = await readJson(req, 2 * 1024 * 1024);
     const out = Core.stockOp(db, b, Date.now(), b.op === 'scan' ? 'scan' : b.op === 'email' ? 'email (pasted)' : 'admin');
@@ -505,11 +534,11 @@ async function api(req, res, url) {
         if (item.website && !/^https?:\/\/[^\s]+\.[^\s]+$/i.test(item.website)) return fail(res, 400, 'Enter a valid website address.');
         db.brands = db.brands || [];
       } else {
-        item.brandId = String(item.brandId || '').slice(0, 80); item.materialId = String(item.materialId || '').slice(0, 80);
-        item.variant = String(item.variant || 'Basic').trim().slice(0, 40) || 'Basic';
         db.products = db.products || [];
-        if (!db.brands.some((b) => b.id === item.brandId)) return fail(res, 400, 'Unknown brand.');
-        if (!db.materials.some((x) => x.id === item.materialId)) return fail(res, 400, 'Unknown filament.');
+        const cp = Core.cleanProduct(item, db);
+        if (cp.error) return fail(res, 400, cp.error);
+        Object.keys(item).forEach((k) => { delete item[k]; });
+        Object.assign(item, cp.product);
       }
     }
     if (!item.id) item.id = newId(col === 'library' ? 'lib' : col === 'printers' ? 'prn' : col === 'brands' ? 'brd' : col === 'products' ? 'prd' : 'mat');
@@ -553,9 +582,10 @@ async function api(req, res, url) {
       if (!/^f-[a-z0-9]+$/.test(id) || !files[id]) continue;
       await fsp.writeFile(path.join(UPLOAD_DIR, id), Buffer.from(emb[id].data || '', 'base64'));
     }
-    db = { version: b.version || 1, settings: b.settings || db.settings, library: b.library, printers: b.printers, materials: b.materials, brands: Array.isArray(b.brands) ? b.brands : undefined, products: Array.isArray(b.products) ? b.products : undefined, requests: b.requests || [], files: files, auth: db.auth,
+    db = { version: b.version || 1, settings: b.settings || db.settings, library: b.library, printers: b.printers, materials: b.materials, profiles: b.profiles && Array.isArray(b.profiles.rows) ? b.profiles : undefined, brands: Array.isArray(b.brands) ? b.brands : undefined, products: Array.isArray(b.products) ? b.products : undefined, requests: b.requests || [], files: files, auth: db.auth,
       stockOrders: b.stockOrders || [], stockLog: b.stockLog || [], devTickets: db.devTickets || [] };
     Core.migrate(db, SEED);
+    mergeMaker(); loadDefaultProfiles(); Core.autoLinkProfiles(db);
     await save(); return send(res, 200, { ok: true });
   }
   return fail(res, 404, 'Not found');

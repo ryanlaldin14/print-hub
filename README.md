@@ -49,3 +49,26 @@ Admin → **Filament** has one page per material (PLA, PETG, …). Each page has
 - Requests still match on material + color: "Black PLA" adds up every brand's Black PLA. When a print is marked printed, the grams come off the smallest spool that covers it (or the biggest first if none does), and the history note says which.
 - Visitors never see brands or products, only the merged colors.
 - Backups (Settings → Export) include brands and products.
+
+### Official colors (manufacturer-colors.json)
+
+`manufacturer-colors.json` sits next to `server.js`. It holds each maker's own product list and color names (3,678 colors, 348 products, 14 brands, PLA / PETG / ABS / ASA / TPU / PA-CF only), read from the makers' sites on the date in its `checked` field.
+
+- **Products** are merged into the Product list on startup. Anything you typed yourself is kept; if it has the same name as an official product it is linked to that product's colors.
+- **Colors** are read from the file when you pick a product. They are not copied into the database. Update the list by replacing the file and redeploying.
+- Picking a color fills the name and, when the maker publishes one, the hex (Bambu Lab and eSun do). Other brands have names only, so the hex stays blank and the swatch is hatched until you set one. Nothing is guessed.
+- Bambu Lab colors also keep Bambu's color code.
+- **Custom color…** is always the last option for anything not on the list.
+- **Log order** uses the same Brand → Product → Color pickers. The color is added to stock when the order arrives. PLA-CF is the CF tab of PLA there too.
+- A CF or GF product with no variant material yet (e.g. PETG-CF) gets one created automatically, marked abrasive, so its stock is never used for plain PETG requests. It runs on no printer until you enable it under Fleet.
+
+
+### Product page and slicer profiles (filament-profiles.csv)
+
+Open any product from its material page with **Product ›**. The page shows the specs, a data sheet link, a photo, stock by color, and the exact profile name to select in each slicer: **Bambu Studio (H2C)** and **Orca-FlashForge (AD5X)**.
+
+- **The profile list** is your slicer export (`filament-profiles.csv`, shipped next to `server.js` and loaded the first time the server starts). When your slicer profiles change, re-export it and use **Filament → Slicer profiles → Upload profile list (CSV)**. A wrong file is refused and the old list is kept.
+- **Linking is by name only.** A product stores just the profile's name (`profiles: { bambu, orca }`). The temperatures, plate temperature, density and max flow shown on the page are read from the list row each time and are never stored on the product, so Print Hub holds no slicer settings.
+- **Automatic links** are made only when a product's name is *exactly* a profile's name (for example "Bambu PLA Matte"). Other brands name their profiles differently, so use **Link a profile** on the product page: it lists the same brand's profiles first and nothing is linked until you pick one. Links you set yourself are never replaced by an upload.
+- **Missing profiles are flagged.** After an upload, any linked profile that is no longer in the list is shown on the Filament page and marked "Not in the latest profile list" on its product.
+- **Data sheet, photo and maker page** are web addresses you paste in with *Add data sheet / photo*. Only http(s) links are accepted.
