@@ -734,3 +734,15 @@ body.no-scroll { overflow: hidden; }
 .prof-list { max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
 .prof-opt { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; text-align: left; padding: 9px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); font: inherit; cursor: pointer; }
 .prof-opt:hover, .prof-opt:focus-visible, .prof-opt.on { border-color: var(--hud); outline: none; }
+
+/* ---------- specifications ---------- */
+.spec-list { display: flex; flex-direction: column; gap: 6px; }
+.spec-edit-row { display: grid; grid-template-columns: 170px 1fr 112px 36px; gap: 10px; align-items: center; }
+@media (max-width: 640px) { .spec-edit-row { grid-template-columns: 1fr 1fr; } }
+.spec-label { font-size: 14px; color: var(--muted); }
+.spec-slot { font-size: 11.5px; }
+.spec-badge { display: inline-block; padding: 2px 7px; border: 1px solid var(--line); border-radius: 3px; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap; color: var(--muted); text-decoration: none; }
+.spec-badge--maker { color: var(--green); border-color: var(--green); }
+.spec-badge--me { color: var(--gold); border-color: var(--gold); }
+.spec-badge--none { opacity: 0.55; }
+.spec-status--bad { color: var(--amber); }

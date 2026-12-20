@@ -141,6 +141,11 @@
     var d = this.db;
     return clone(Object.assign({ settings: d.settings, library: d.library, printers: d.printers, materials: d.materials, brands: d.brands, products: d.products, profileInfo: Core.profileSummary(d), reserved: Core.computeReserved(d), onOrder: Core.onOrderMap(d) }, Core.adminStockView(d)));
   };
+  DemoBackend.prototype.fetchSpecs = async function (payload) {
+    this._admin();
+    return { ok: true, status: 'offline', specs: [], pageUrl: payload && payload.url || '', dataSheetUrl: '', at: Date.now(),
+      message: 'Reading a maker’s page needs the live Print Hub server. This copy runs in your browser, so type the values in.' };
+  };
   DemoBackend.prototype._ensureProfiles = async function () {
     if (this.db.profiles && this.db.profiles.rows && this.db.profiles.rows.length) return;
     var csv = window.PRINTHUB_PROFILES_CSV;
@@ -374,6 +379,7 @@
   ApiBackend.prototype.deleteItem = function (col, id) { return this._req('DELETE', 'api/admin/' + col + '/' + encodeURIComponent(id)); };
   ApiBackend.prototype.saveSettings = function (s) { return this._req('PUT', 'api/admin/settings', s); };
   ApiBackend.prototype.changePassword = function (cur, next) { return this._req('POST', 'api/admin/password', { current: cur, next: next }); };
+  ApiBackend.prototype.fetchSpecs = function (payload) { return this._req('POST', 'api/admin/specs/fetch', payload); };
   ApiBackend.prototype.profiles = function () { return this._req('GET', 'api/admin/profiles'); };
   ApiBackend.prototype.saveProfiles = function (csv, file) { return this._req('PUT', 'api/admin/profiles', { csv: csv, file: file }); };
   ApiBackend.prototype.stockOp = function (payload) { return this._req('POST', 'api/admin/stock', payload); };
@@ -2827,11 +2833,29 @@
       h('button', { class: 'linkish', type: 'button', onclick: function () { A.prodPage = null; A.matPage = null; drawTab(); } }, 'Filament'), h('span', { class: 'dim' }, '  ›  '),
       h('button', { class: 'linkish', type: 'button', onclick: function () { A.prodPage = null; A.matPage = base.id; A.matTab = productVariantTab(p); drawTab(); } }, base.name), h('span', { class: 'dim' }, '  ›  '),
       h('button', { class: 'linkish', type: 'button', onclick: function () { A.prodPage = null; A.matPage = base.id; A.matTab = productVariantTab(p); drawTab(); } }, productVariantTab(p)), h('span', { class: 'dim' }, '  ›  '), title));
-    var body = h('div'); box.appendChild(body);
+    var body = h('div'), topEl = h('div'), restEl = h('div');
+    // the specifications editor is built once, so what you are typing survives the redraw when the profile list finishes loading
+    var specEd = specsEditor();
+    specEd.load({ productId: p.id, saved: p.specs, url: p.url, at: p.specsAt, specsUrl: p.specsUrl, dataSheet: p.dataSheet });
+    var specSave = h('button', { class: 'btn btn--primary btn--sm', type: 'button', onclick: async function () {
+      var pay = specEd.payload();
+      if (!pay) { toast('No changes to save.'); return; }
+      var q = clone(p); Object.assign(q, pay); if (p.dataSheet) q.dataSheet = p.dataSheet;
+      try {
+        await store().saveItem('products', q); await reload(); specEd.clean();
+        var fresh = (A.cat.products || []).filter(function (x) { return x.id === p.id; })[0];
+        if (fresh) { p.specs = fresh.specs; p.specsAt = fresh.specsAt; p.specsUrl = fresh.specsUrl; p.dataSheet = fresh.dataSheet; }
+        toast('Specifications saved.'); draw();
+      } catch (e) { toast(e.message, true); }
+    } }, 'Save specifications');
+    var specSec = h('div', { style: { marginTop: '22px' } },
+      h('div', { class: 'spread', style: { marginBottom: '8px' } }, h('div', { class: 'mono dim', style: { letterSpacing: '0.12em', fontSize: '12px' } }, 'SPECIFICATIONS'), specSave), specEd.el);
+    body.appendChild(topEl); body.appendChild(specSec); body.appendChild(restEl); box.appendChild(body);
     var mine = p.id;
     function draw() {
       if (A.prodPage !== mine) return;
-      clear(body);
+      clear(topEl); clear(restEl);
+      var realBody = body; body = topEl;
       var db = coreDb(), links = Core.SLICERS.map(function (s) { return { s: s, st: Core.productProfile(db, p, s.id) }; });
       var specRow = (links.filter(function (l) { return l.st.row; })[0] || {}).st;
       var specFrom = specRow ? links.filter(function (l) { return l.st === specRow; })[0].s : null, sr = specRow && specRow.row;
@@ -2849,11 +2873,13 @@
         p.photoUrl ? h('img', { class: 'prod-photo', src: p.photoUrl, alt: title, referrerpolicy: 'no-referrer' })
                    : h('button', { class: 'prod-photo prod-photo--empty mono', type: 'button', onclick: function () { productEditModal(p); } }, 'MAKER PHOTO', h('span', null, '+ add a photo link')),
         h('div', { class: 'prod-specs' },
+          h('div', { class: 'mono dim', style: { fontSize: '12px', letterSpacing: '0.12em', marginBottom: '6px' } }, 'SLICER PROFILE SETTINGS'),
           sr ? [spec('NOZZLE', sr.temp != null ? sr.temp + ' °C' + range : '—'), spec('TEXTURED PLATE', sr.plate != null ? sr.plate + ' °C' : '—'),
                 spec('DENSITY', sr.density != null ? sr.density + ' g/cm³' : '—'), spec('MAX FLOW', sr.flow != null ? sr.flow + ' mm³/s' : '—'),
                 h('div', { class: 'mono dim', style: { fontSize: '11.5px', marginTop: '10px' } }, 'Read from the ' + specFrom.label + ' profile list, not stored on the product.')]
              : h('p', { class: 'hint', style: { margin: 0 } }, 'Link a slicer profile below to see its temperatures, density and flow here.'))));
 
+      body = restEl;
       body.appendChild(h('div', { class: 'mono dim', style: { margin: '22px 0 8px', letterSpacing: '0.12em', fontSize: '12px' } }, 'SELECT THIS PROFILE'));
       links.forEach(function (l) {
         var st = l.st, label = l.s.label.toUpperCase() + ' · ' + l.s.printer;
@@ -2876,6 +2902,7 @@
         return h('button', { class: 'stock-chip', type: 'button', title: 'Edit ' + x.entry.name, onclick: function () { entryModal(base, x); } },
           swatch(x.entry.hex), x.entry.name, h('span', { class: 'amt ' + PH.stockTone(g) }, g === null ? (x.entry.inStock ? 'not tracked' : 'out') : Core.fmtGrams(g)));
       })));
+      body = realBody;
     }
     draw();   // shows what we know now, then again once the profile list has loaded
     loadProfiles().then(draw, draw);
@@ -3181,14 +3208,106 @@
     return base;
   }
 
-  /* ---------- Brand → Product → Color picker, shared by Add filament and Log order ---------- */
+  /* ---------- specifications editor: maker values + your own, every field editable ---------- */
+  function specsEditor() {
+    var S = { rows: [], productId: '', url: '', at: 0, specsUrl: '', dataSheet: '', dirty: false, loading: false };
+    var list = h('div', { class: 'spec-list' });
+    var status = h('div', { class: 'hint spec-status', role: 'status', style: { margin: 0 } });
+    var linkIn = h('input', { type: 'url', maxlength: 500, placeholder: 'https://… the maker’s product page', 'aria-label': 'Maker product page link' });
+    var linkBox = h('div', { class: 'row hidden' }, h('div', { style: { flex: 1, minWidth: '200px' } }, linkIn), h('span', { class: 'hint', style: { margin: 0 } }, 'then press Refresh specs'));
+    var refreshBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { api.refresh(); } }, 'Refresh specs');
+    var addBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: function () { S.rows.push({ key: '', label: '', std: false, value: '', by: '', src: '', orig: '', fresh: true }); draw(); } }, icon('plus'), 'Add a row');
+    var el = h('div', { class: 'stack' }, list, h('div', { class: 'row' }, refreshBtn, addBtn), linkBox, status);
+
+    function rowsFrom(saved) {
+      var by = {}; (saved || []).forEach(function (r) { if (r.key) by[r.key] = r; });
+      var rows = Core.STANDARD_SPECS.map(function (sd) { var r = by[sd.key]; return { key: sd.key, label: sd.label, std: true, value: r ? r.value : '', by: r ? r.by : '', src: r && r.src || '', orig: r && r.by === 'maker' ? r.value : '' }; });
+      (saved || []).forEach(function (r) {
+        if (r.key && Core.STANDARD_SPECS.some(function (s) { return s.key === r.key; })) return;
+        rows.push({ key: r.key || '', label: r.label, std: false, value: r.value, by: r.by, src: r.src || '', orig: r.by === 'maker' ? r.value : '' });
+      });
+      return rows;
+    }
+    function toSaved() {
+      return Core.cleanSpecs(S.rows.map(function (r) { return { key: r.key, label: r.label, value: r.value, by: r.by === 'maker' ? 'maker' : 'me', src: r.src }; }));
+    }
+    function badge(r) {
+      if (r.by === 'maker') return r.src ? h('a', { class: 'spec-badge spec-badge--maker', href: r.src, target: '_blank', rel: 'noopener noreferrer' }, 'from maker ↗') : h('span', { class: 'spec-badge spec-badge--maker' }, 'from maker');
+      if (r.by === 'me' && String(r.value).trim()) return h('span', { class: 'spec-badge spec-badge--me' }, 'entered by me');
+      return h('span', { class: 'spec-badge spec-badge--none' }, 'not listed');
+    }
+    function draw() {
+      clear(list);
+      S.rows.forEach(function (r, i) {
+        var slot = h('span', { class: 'spec-slot' }, badge(r));
+        var val = h('input', { type: 'text', maxlength: 160, value: r.value, placeholder: 'blank: type it in', 'aria-label': (r.label || 'Value') });
+        val.addEventListener('input', function () {
+          r.value = val.value; S.dirty = true;
+          if (r.by === 'maker' && val.value.trim() !== r.orig) r.by = 'me'; else if (r.by !== 'maker') r.by = val.value.trim() ? 'me' : '';
+          clear(slot); slot.appendChild(badge(r));
+        });
+        var lab;
+        if (r.std) lab = h('span', { class: 'spec-label' }, r.label);
+        else { lab = h('input', { type: 'text', maxlength: 60, value: r.label, placeholder: 'Name, e.g. Spool width', 'aria-label': 'Row name', class: 'spec-label-in' }); lab.addEventListener('input', function () { r.label = lab.value; S.dirty = true; }); }
+        list.appendChild(h('div', { class: 'spec-edit-row' }, lab, val, slot,
+          r.std ? h('span') : h('button', { class: 'btn btn--sm btn--danger', type: 'button', title: 'Remove this row', 'aria-label': 'Remove row', onclick: function () { S.rows.splice(i, 1); S.dirty = true; draw(); } }, icon('trash'))));
+        if (r.fresh) { r.fresh = false; setTimeout(function () { if (lab.focus) lab.focus(); }, 0); }
+      });
+    }
+    function flat(a) { return [].concat(a).reduce(function (x, y) { return x.concat(Array.isArray(y) ? flat(y) : [y]); }, []); }
+    function say(parts, bad) { clear(status); status.classList.toggle('spec-status--bad', !!bad); flat(parts).forEach(function (p) { if (p === '' || p == null) return; status.appendChild(typeof p === 'string' ? document.createTextNode(p) : p); }); }
+    var ext = function (url, text) { return h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, text); };
+
+    var api = {
+      el: el,
+      load: function (info) {
+        S.productId = info.productId || ''; S.url = info.url || ''; S.at = info.at || 0; S.specsUrl = info.specsUrl || ''; S.dataSheet = info.dataSheet || ''; S.dirty = false;
+        S.rows = rowsFrom(Core.cleanSpecs(info.saved)); linkIn.value = ''; linkBox.classList.toggle('hidden', !!S.url);
+        draw();
+        var has = Core.cleanSpecs(info.saved).length;
+        if (has) say(['Saved on this product' + (S.at ? ' (' + new Date(S.at).toLocaleDateString() + ')' : '') + '. ', S.specsUrl ? ext(S.specsUrl, 'Source ↗') : '', ' Change any value, or press Refresh specs: values you entered are never replaced.']);
+        else say(S.url ? 'Nothing saved yet for this product.' : 'No maker page is known for this product. Paste its link below to read it, or type the values in.');
+      },
+      refresh: async function () {
+        if (S.loading) return;
+        var url = S.url || linkIn.value.trim();
+        S.loading = true; refreshBtn.disabled = true; say('Reading the maker’s page…');
+        try {
+          var res = await store().fetchSpecs({ productId: S.productId || undefined, url: url || undefined });
+          var merged = Core.mergeSpecs(toSaved(), res.specs || []);
+          var typed = S.rows.filter(function (r) { return !r.std && !r.key && !String(r.value).trim() && r.label; });   // keep rows you named but have not filled yet
+          S.rows = rowsFrom(merged).concat(typed);
+          if (res.pageUrl) S.specsUrl = res.pageUrl; if (res.dataSheetUrl) S.dataSheet = res.dataSheetUrl; if (res.at) S.at = res.at;
+          if ((res.specs || []).length) S.dirty = true;
+          draw();
+          var n = (res.specs || []).length, fromSheet = (res.specs || []).some(function (x) { return x.kind === 'datasheet'; }), fromPage = (res.specs || []).some(function (x) { return x.kind === 'page'; });
+          if (n) say(['Read ' + n + ' value' + (n === 1 ? '' : 's') + ' from the maker’s ', fromSheet ? ext(res.dataSheetUrl, 'data sheet ↗') : ext(res.pageUrl, 'page ↗'), fromSheet && fromPage ? [' and ', ext(res.pageUrl, 'page ↗')] : '', '. Blank fields were not listed, so they are left for you. ', res.message || '']);
+          else say([res.message || 'Nothing was read.', ' ', res.pageUrl ? ext(res.pageUrl, 'Open the page ↗') : ''], true);
+        } catch (e) { say(e.message, true); }
+        S.loading = false; refreshBtn.disabled = false;
+      },
+      dirty: function () { return S.dirty; },
+      /* what to store on the product, or null when nothing changed */
+      payload: function () {
+        if (!S.dirty) return null;
+        var p = { specs: toSaved(), specsAt: S.at || Date.now() };
+        if (S.specsUrl) p.specsUrl = S.specsUrl;
+        if (S.dataSheet) p.dataSheet = S.dataSheet;
+        return p;
+      },
+      clean: function () { S.dirty = false; }
+    };
+    return api;
+  }
+
+  /* ---------- Brand → Filament type → Product → Specifications → Color & amount, shared by Add filament and Log order ---------- */
   var pickerSeq = 0;
   function filamentPicker(opts) {
     var edit = !!opts.edit, e0 = opts.entry || null, orig = opts.orig || null, pages = pageMats(), seq = ++pickerSeq, tok = 0;
-    var st = { base: opts.base || pages[0], official: null };
-    var matSel = h('select', { 'aria-label': 'Material' }, pages.map(function (mt) { return h('option', { value: mt.id }, mt.name); }));
-    matSel.value = st.base.id;
+    var st = { base: opts.base || pages[0], official: null, rec: null, recList: [], specKey: '' };
+    var Mk = window.PrintHubMaker;
 
+    // 1 · brand
     var brandSel = h('select', { 'aria-label': 'Brand' });
     var nbName = h('input', { type: 'text', maxlength: 60, placeholder: 'Brand name' });
     var nbSite = h('input', { type: 'text', maxlength: 200, placeholder: 'https://…' });
@@ -3201,10 +3320,34 @@
       brandSel.value = sel || '';
     }
 
+    // 2 · filament type (only the types the brand makes; defaults to the page you are on)
+    var typeSel = h('select', { 'aria-label': 'Filament type' });
+    function typeLabel(m) { return Core.MAKER_LABEL[m.id] || m.name; }
+    function typeList() {
+      var bid = brandSel.value, all = pages.map(function (m) { return { page: m.id, label: typeLabel(m) }; });
+      if (!bid || bid === '__new') return all;
+      var b = brandOf(bid), set = {};
+      if (Mk.data && b) Core.makerTypes(Mk.data, b.name).forEach(function (t) { set[t.page] = 1; });
+      (A.cat.products || []).forEach(function (p) { if (p.brandId === bid) set[p.materialId] = 1; });
+      if (edit) set[st.base.id] = 1;
+      var out = all.filter(function (x) { return set[x.page]; });
+      return out.length ? out : all;
+    }
+    function fillTypes() {
+      var list = typeList(); clear(typeSel);
+      list.forEach(function (t) { typeSel.appendChild(h('option', { value: t.page }, t.label)); });
+      if (!list.some(function (t) { return t.page === st.base.id; }) && list[0]) st.base = pages.filter(function (x) { return x.id === list[0].page; })[0];
+      typeSel.value = st.base.id; typeSel.disabled = edit;
+    }
+
+    // 3 · product: an existing one, or a new one picked from the maker's list (or typed under Other…)
     var prodSel = h('select', { 'aria-label': 'Product' });
+    var variantSel = h('select', { 'aria-label': 'Variant' });
     var npName = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. PLA Matte' });
     var npVar = h('input', { type: 'text', maxlength: 40, list: 'variant-hints-' + seq, value: 'Basic', placeholder: 'Basic, Matte, Silk+, CF…' });
-    var npBox = h('div', { class: 'grid-2 hidden' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'New product'), npName), h('label', { class: 'f' }, h('span', null, 'Variant tab'), npVar));
+    var otherBox = h('div', { class: 'grid-2 hidden' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'Product name'), npName), h('label', { class: 'f' }, h('span', null, 'Variant tab'), npVar));
+    var variantNote = h('div', { class: 'hint', style: { margin: 0 } });
+    var newBox = h('div', { class: 'stack hidden' }, h('label', { class: 'f' }, h('span', { class: 'req' }, 'Variant'), variantSel), variantNote, otherBox);
     var note = h('div', { class: 'hint', style: { marginTop: '8px' } });
     var hints = h('datalist', { id: 'variant-hints-' + seq }, VARIANT_HINTS.map(function (v) { return h('option', { value: v }); }));
     function prodLabel(p) { return p.name + (p.variant && p.variant !== 'Basic' && p.name.toLowerCase().indexOf(p.variant.toLowerCase()) === -1 ? ' · ' + p.variant : ''); }
@@ -3217,14 +3360,56 @@
       if (bid) prodSel.appendChild(h('option', { value: '__new' }, '+ New product…'));
       prodSel.value = bid === '__new' ? '__new' : (sel || '');
       prodSel.disabled = !bid || bid === '__new';
+      if (prodSel.value === '__new') fillVariants();
       refresh();
     }
+    function fillVariants() {
+      clear(variantSel); st.rec = null;
+      var b = brandSel.value && brandSel.value !== '__new' ? brandOf(brandSel.value) : null;
+      st.recList = b && Mk.data ? Core.makerProductsFor(Mk.data, b.name, st.base.id) : [];
+      if (!st.recList.length) {
+        variantSel.appendChild(h('option', { value: '__other' }, 'Other…')); variantSel.value = '__other'; variantSel.disabled = true;
+        variantNote.textContent = b ? 'There is no official ' + typeLabel(st.base) + ' list for ' + b.name + ', so type the product below.' : 'Type the product below.';
+        return;
+      }
+      variantSel.disabled = false; variantNote.textContent = '';
+      variantSel.appendChild(h('option', { value: '' }, 'Choose a variant…'));
+      var groups = {}, order = [];
+      st.recList.forEach(function (r) { if (!groups[r.variant]) { groups[r.variant] = h('optgroup', { label: r.variant }); order.push(r.variant); } groups[r.variant].appendChild(h('option', { value: r.makerKey }, r.name)); });
+      order.forEach(function (v) { variantSel.appendChild(groups[v]); });
+      variantSel.appendChild(h('option', { value: '__other' }, 'Other…'));
+      variantSel.value = '';
+    }
+    function existingByKey(key) { return (A.cat.products || []).filter(function (p) { return p.makerKey === key && p.brandId === brandSel.value; })[0] || null; }
+    function otherShown() { return prodSel.value === '__new' && variantSel.value === '__other'; }
+    function currentProduct() {
+      if (prodSel.value && prodSel.value !== '__new') { var p = productOf(prodSel.value); return p ? { kind: 'existing', p: p } : null; }
+      if (prodSel.value === '__new') { if (st.rec) return { kind: 'maker', rec: st.rec }; if (otherShown()) return { kind: 'other' }; }
+      return null;
+    }
     function chosenVariant() {
-      if (prodSel.value === '__new') return npVar.value.trim() || 'Basic';
-      var p = productOf(prodSel.value); return p ? (p.variant || 'Basic') : null;
+      var c = currentProduct(); if (!c) return null;
+      return c.kind === 'existing' ? (c.p.variant || 'Basic') : c.kind === 'maker' ? c.rec.variant : (npVar.value.trim() || 'Basic');
     }
 
-    // color: official list (dropdown) or typed
+    // 4 · specifications
+    var specEd = opts.noSpecs ? null : specsEditor();
+    var specSec = specEd ? h('div', { class: 'editor-section hidden' }, h('h4', null, '4 · Specifications'), specEd.el) : null;
+    function syncSpecs() {
+      if (!specEd) return;
+      var c = currentProduct();
+      var key = !c ? '' : c.kind === 'existing' ? 'p:' + c.p.id : c.kind === 'maker' ? 'm:' + c.rec.makerKey : 'other';
+      if (key === st.specKey) return;
+      st.specKey = key; specSec.classList.toggle('hidden', !key);
+      if (!key) return;
+      if (c.kind === 'existing') {
+        var p = c.p; specEd.load({ productId: p.id, saved: p.specs, url: p.url, at: p.specsAt, specsUrl: p.specsUrl, dataSheet: p.dataSheet });
+        if (!edit && !(p.specs && p.specs.length) && p.url) specEd.refresh();
+      } else if (c.kind === 'maker') { specEd.load({ productId: '', saved: [], url: c.rec.url }); if (c.rec.url) specEd.refresh(); }
+      else specEd.load({ productId: '', saved: [], url: '' });
+    }
+
+    // 5 · color: the maker's official list (dropdown) or typed
     var cName = h('input', { type: 'text', maxlength: 40, value: e0 ? e0.name : '', placeholder: 'e.g. Charcoal', 'aria-label': 'Color name' });
     var startHex = e0 && /^#[0-9a-f]{6}$/i.test(e0.hex || '') ? e0.hex : '';
     var cPick = h('input', { type: 'color', value: startHex || '#888888', 'aria-label': 'Color' });
@@ -3244,16 +3429,17 @@
     cName.addEventListener('input', function () { if (st.official && cName.value.trim() !== st.official.color) { st.official = null; dd.setValue({ custom: true }); setHexNote(); } });
 
     async function refreshColors() {
-      var mine = ++tok, p = (prodSel.value && prodSel.value !== '__new') ? productOf(prodSel.value) : null, list = [], why = '';
-      if (p && p.makerKey) {
-        var mk = await PrintHubMaker.load();
-        var rec = mk && mk.index[p.makerKey];
+      var mine = ++tok, c = currentProduct(), list = [], why = '';
+      var mk = c ? (c.kind === 'existing' ? c.p.makerKey : c.kind === 'maker' ? c.rec.makerKey : '') : '';
+      if (mk) {
+        var loaded = await Mk.load();
+        var rec = loaded && loaded.index[mk];
         if (rec) list = rec.colors; else why = 'The official color list could not be loaded, so type the color.';
-      } else if (p) why = 'No official color list for this product, so type the color.';
+      } else if (c) why = 'No official color list for this product, so type the color.';
       if (mine !== tok) return;
       ddBox.classList.toggle('hidden', !list.length);
       dd.setItems(list);
-      var nm = cName.value.trim().toLowerCase(), hit = nm ? list.filter(function (c) { return c.color.toLowerCase() === nm; })[0] : null;
+      var nm = cName.value.trim().toLowerCase(), hit = nm ? list.filter(function (x) { return x.color.toLowerCase() === nm; })[0] : null;
       if (hit) { st.official = hit; dd.setValue(hit); }
       else if (st.official && list.indexOf(st.official) !== -1) dd.setValue(st.official);
       else { st.official = null; dd.setValue(nm && list.length ? { custom: true } : null); }
@@ -3261,26 +3447,43 @@
     }
     function refresh() {
       nbBox.classList.toggle('hidden', brandSel.value !== '__new');
-      npBox.classList.toggle('hidden', prodSel.value !== '__new');
-      var v = chosenVariant();
-      note.textContent = v ? 'This goes in the “' + v + '” tab on the ' + st.base.name + ' page.' : (edit && prodSel.value === '' && brandSel.value ? '' : 'The product sets which tab it appears under.');
+      var isNew = prodSel.value === '__new';
+      newBox.classList.toggle('hidden', !isNew);
+      otherBox.classList.toggle('hidden', !otherShown());
+      var v = chosenVariant(), c = currentProduct();
+      note.textContent = c && c.kind === 'maker' ? 'This creates “' + c.rec.name + '” in the “' + c.rec.variant + '” tab on the ' + st.base.name + ' page.'
+        : v ? 'This goes in the “' + v + '” tab on the ' + st.base.name + ' page.' : (edit && prodSel.value === '' && brandSel.value ? '' : 'The product sets which tab it appears under.');
+      syncSpecs();
       refreshColors();
     }
     function resetOfficial() { if (st.official) { st.official = null; cName.value = ''; cHex.value = ''; dd.setValue(null); } }
-    brandSel.addEventListener('change', function () { resetOfficial(); fillProducts(''); });
-    prodSel.addEventListener('change', function () { resetOfficial(); refresh(); });
+    brandSel.addEventListener('change', function () { resetOfficial(); fillTypes(); fillProducts(''); });
+    typeSel.addEventListener('change', function () { st.base = pages.filter(function (x) { return x.id === typeSel.value; })[0]; resetOfficial(); fillProducts(''); });
+    prodSel.addEventListener('change', function () { resetOfficial(); if (prodSel.value === '__new') fillVariants(); refresh(); });
+    variantSel.addEventListener('change', function () {
+      var v = variantSel.value; st.rec = null;
+      if (v && v !== '__other') {
+        var rec = st.recList.filter(function (r) { return r.makerKey === v; })[0], ex = rec && existingByKey(rec.makerKey);
+        if (ex) { fillProducts(ex.id); return; }          // already in your list: just select it
+        st.rec = rec;
+      }
+      resetOfficial(); refresh();
+    });
     npVar.addEventListener('input', refresh);
-    matSel.addEventListener('change', function () { st.base = pages.filter(function (x) { return x.id === matSel.value; })[0]; resetOfficial(); fillProducts(''); });
 
+    var colorNo = specEd ? '5' : '4';
     var el = h('div', { class: 'stack-lg' },
-      (!opts.base && !edit) ? h('label', { class: 'f' }, h('span', null, 'Material'), matSel) : null,
       h('div', { class: 'editor-section' }, h('h4', null, '1 · Brand'), h('div', { class: 'stack' }, brandSel, nbBox)),
-      h('div', { class: 'editor-section' }, h('h4', null, '2 · Product'), h('div', { class: 'stack' }, prodSel, npBox), note),
-      h('div', { class: 'editor-section' }, h('h4', null, '3 · Color & amount'),
+      h('div', { class: 'editor-section' }, h('h4', null, '2 · Filament type'), typeSel),
+      h('div', { class: 'editor-section' }, h('h4', null, '3 · Product'), h('div', { class: 'stack' }, prodSel, newBox), note),
+      specSec,
+      h('div', { class: 'editor-section' }, h('h4', null, colorNo + ' · Color & amount'),
         h('div', { class: 'stack' }, ddBox, h('div', { class: 'row' }, cPick, h('div', { style: { flex: 1, minWidth: '140px' } }, cName), cHex), cNote, opts.amountEl || null)),
       hints);
     fillBrands(e0 ? e0.brandId || '' : '');
+    fillTypes();
     fillProducts(e0 ? e0.productId || '' : '');
+    Mk.load().then(function () { fillTypes(); if (prodSel.value === '__new' && !st.recList.length) fillVariants(); refresh(); });
 
     function check() {
       var errs = [], bid = brandSel.value, pid = prodSel.value, nbn = nbName.value.trim();
@@ -3290,12 +3493,18 @@
         else if ((A.cat.brands || []).some(function (b) { return b.name.toLowerCase() === nbn.toLowerCase(); })) errs.push('That brand already exists. Pick it from the list.');
       } else if (!bid && !edit) errs.push('Choose a brand.');
       if (bid && pid === '__new') {
-        var pn = npName.value.trim().toLowerCase();
-        if (!pn) errs.push('Enter the new product’s name.');
-        else if ((A.cat.products || []).some(function (p) { return p.brandId === bid && p.materialId === st.base.id && p.name.toLowerCase() === pn; })) errs.push('That product already exists for this brand. Pick it from the list.');
-      }
-      else if (bid && bid !== '__new' && !pid && !edit) errs.push('Choose a product.');
+        if (st.recList.length && !variantSel.value) errs.push('Choose a variant, or pick Other….');
+        else if (otherShown()) {
+          var pn = npName.value.trim().toLowerCase();
+          if (!pn) errs.push('Enter the new product’s name.');
+          else if ((A.cat.products || []).some(function (p) { return p.brandId === bid && p.materialId === st.base.id && p.name.toLowerCase() === pn; })) errs.push('That product already exists for this brand. Pick it from the list.');
+        }
+      } else if (bid && bid !== '__new' && !pid && !edit) errs.push('Choose a product.');
       return errs;
+    }
+    function remember(p) {
+      var i = (A.cat.products || []).findIndex(function (x) { return x.id === p.id; });
+      if (i >= 0) A.cat.products[i] = p; else (A.cat.products = A.cat.products || []).push(p);
     }
     async function commit() {
       var bid = brandSel.value, pid = prodSel.value, brandId = bid === '__new' ? '' : bid;
@@ -3303,18 +3512,30 @@
         var nb = await store().saveItem('brands', { id: uniqueBrandId(nbName.value.trim()), name: nbName.value.trim(), website: nbSite.value.trim() });
         brandId = nb.id; (A.cat.brands = A.cat.brands || []).push(nb);
       }
-      var productId = '', variant = null;
-      if (brandId && pid === '__new') {
-        var np = await store().saveItem('products', { brandId: brandId, name: npName.value.trim(), materialId: st.base.id, variant: npVar.value.trim() || 'Basic' });
-        productId = np.id; variant = np.variant || 'Basic'; (A.cat.products = A.cat.products || []).push(np);
+      var productId = '', variant = null, sp = specEd ? specEd.payload() : null, c = currentProduct();
+      if (brandId && c && c.kind === 'maker') {
+        var rec = c.rec, ex = existingByKey(rec.makerKey);
+        if (ex) { productId = ex.id; variant = ex.variant || 'Basic'; }
+        else {
+          var mp = await store().saveItem('products', Object.assign({ brandId: brandId, name: rec.name, materialId: st.base.id, variant: rec.variant, makerKey: rec.makerKey, source: 'maker', url: rec.url }, sp || {}));
+          remember(mp); productId = mp.id; variant = mp.variant || 'Basic'; sp = null; if (specEd) specEd.clean();
+        }
+      } else if (brandId && pid === '__new') {
+        var np = await store().saveItem('products', Object.assign({ brandId: brandId, name: npName.value.trim(), materialId: st.base.id, variant: npVar.value.trim() || 'Basic' }, sp || {}));
+        remember(np); productId = np.id; variant = np.variant || 'Basic'; sp = null; if (specEd) specEd.clean();
       } else if (pid) { productId = pid; variant = (productOf(pid) || {}).variant || 'Basic'; }
+      if (sp && productId) {                              // specs changed on an existing product: save them on the product so the next spool reuses them
+        var before = productOf(productId), cur = clone(before); Object.assign(cur, sp);
+        if (before.dataSheet) cur.dataSheet = before.dataSheet;                  // never replace a data sheet link you set
+        remember(await store().saveItem('products', cur)); specEd.clean();
+      }
       var target = productId ? await ensureTarget(st.base, variant) : (edit && orig ? orig.mat : st.base);
       var hex = /^#[0-9a-f]{6}$/i.test(cHex.value.trim()) ? cHex.value.trim().toUpperCase() : '';
       var name = cName.value.trim();
       var code = st.official ? (st.official.maker_code || '') : (e0 && e0.makerCode && e0.name.toLowerCase() === name.toLowerCase() ? e0.makerCode : '');
       return { brandId: brandId, productId: productId, variant: variant, target: target, base: st.base, color: { name: name, hex: hex, makerCode: code } };
     }
-    return { el: el, st: st, check: check, commit: commit, focus: function () { (edit ? cName : (!opts.base ? matSel : brandSel)).focus(); } };
+    return { el: el, st: st, check: check, commit: commit, focus: function () { (edit ? cName : brandSel).focus(); }, specs: specEd };
   }
 
   /* ---------- add / edit one stock entry ---------- */
@@ -3405,7 +3626,7 @@
       var tot = h('span', { class: 'mono' });
       function showTot() { tot.textContent = '= ' + Core.fmtGrams((parseInt(n.value, 10) || 0) * parseInt(sz.value, 10)); }
       n.addEventListener('input', showTot); sz.addEventListener('change', showTot); showTot();
-      var pk = filamentPicker({ base: null, amountEl: h('div', { class: 'row' }, n, h('span', { class: 'mono dim' }, 'spool(s) ×'), sz, tot) });
+      var pk = filamentPicker({ base: null, noSpecs: true, amountEl: h('div', { class: 'row' }, n, h('span', { class: 'mono dim' }, 'spool(s) ×'), sz, tot) });
       var row = h('div', { class: 'order-line' }, pk.el,
         h('button', { class: 'btn btn--sm btn--danger', type: 'button', style: { marginTop: '10px' }, onclick: function () { row.remove(); } }, icon('trash'), 'Remove this line'));
       row._pk = pk; row._amount = function () { var s = parseInt(n.value, 10); return s >= 1 ? s * parseInt(sz.value, 10) : 0; };

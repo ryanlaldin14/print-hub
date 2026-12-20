@@ -72,3 +72,16 @@ Open any product from its material page with **Product ›**. The page shows the
 - **Automatic links** are made only when a product's name is *exactly* a profile's name (for example "Bambu PLA Matte"). Other brands name their profiles differently, so use **Link a profile** on the product page: it lists the same brand's profiles first and nothing is linked until you pick one. Links you set yourself are never replaced by an upload.
 - **Missing profiles are flagged.** After an upload, any linked profile that is no longer in the list is shown on the Filament page and marked "Not in the latest profile list" on its product.
 - **Data sheet, photo and maker page** are web addresses you paste in with *Add data sheet / photo*. Only http(s) links are accepted.
+
+
+### Adding a product: Brand → Filament type → Product → Specifications → Color & amount
+
+- **Filament type** lists only the types that brand makes (from `manufacturer-colors.json`) and starts on the page you are on.
+- **Product** lists your products for that brand and type. **+ New product…** shows a **Variant** list of the maker's products for that type, grouped by variant tab. Picking one selects it if you already have it, or creates it in the right tab. **Other…** keeps the plain name and variant boxes.
+- **Specifications** (step 4) reads the maker's page from the Print Hub server the first time a product is picked: the data sheet (PDF) if the page links one, otherwise the spec text on the page. It reads nozzle and bed temperature, print speed, drying, density, tensile strength and heat resistance, plus flexural and impact strength when listed. Each value links to where it came from.
+- **A value is filled in only when the text states it**, in range and with its unit. Anything else stays blank for you to type. Fahrenheit values are not converted, and pages drawn by scripts give nothing. Several sites refuse automatic reads; you then get a message and blank fields.
+- **Every field is editable**, before saving and later on the product page (**Specifications → Save specifications**). A value you change or type is marked *entered by me*; **Add a row** adds your own name + value rows.
+- **Refresh specs** updates only values marked *from maker*, and adds newly published ones. It never replaces anything you entered.
+- Specs are saved on the product, so the next spool reuses them. Log order skips this step.
+- **Safety:** the fetch runs only for an admin, only reads http(s) pages, and refuses private, local and cloud-metadata addresses (also when a page redirects there). `ALLOW_PRIVATE_FETCH=1` lifts that for testing against a local server only; leave it unset on Render.
+- `specs.js` holds the reader; it needs no packages.

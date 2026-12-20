@@ -1012,10 +1012,65 @@
     if (item.makerKey) out.makerKey = String(item.makerKey).slice(0, 200);
     if (item.source === 'maker') out.source = 'maker';
     if (mu) out.url = mu; if (ds) out.dataSheet = ds; if (ph) out.photoUrl = ph;
+    var specs = cleanSpecs(item.specs); if (specs.length) out.specs = specs;
+    var at = Number(item.specsAt); if (at > 0 && isFinite(at)) out.specsAt = at;
+    var su = url(item.specsUrl); if (su) out.specsUrl = su;
     var pr = {};
     SLICERS.forEach(function (s) { var v = item.profiles && item.profiles[s.id]; if (v) pr[s.id] = String(v).trim().slice(0, 160); });
     if (Object.keys(pr).length) out.profiles = pr;
     return { product: out };
+  }
+  /* ---------- specifications on a product ----------
+   * product.specs = [{ key?, label, value, by: 'maker' | 'me', src? }]. A value is saved only if it has text, so a blank
+   * field stays blank. 'me' rows are yours: a refresh from the maker never changes them. */
+  var STANDARD_SPECS = [
+    { key: 'nozzle', label: 'Nozzle temperature' }, { key: 'bed', label: 'Bed temperature' }, { key: 'speed', label: 'Print speed' },
+    { key: 'drying', label: 'Drying' }, { key: 'density', label: 'Density' }, { key: 'strength', label: 'Tensile strength' }, { key: 'heat', label: 'Heat resistance' }
+  ];
+  var SPEC_LABELS = { nozzle: 'Nozzle temperature', bed: 'Bed temperature', speed: 'Print speed', drying: 'Drying', density: 'Density', strength: 'Tensile strength', heat: 'Heat resistance', flexural: 'Flexural strength', impact: 'Impact strength' };
+  function cleanSpecs(rows) {
+    var out = [], seen = {};
+    (Array.isArray(rows) ? rows : []).slice(0, 40).forEach(function (r) {
+      if (!r || typeof r !== 'object') return;
+      var value = String(r.value == null ? '' : r.value).trim().slice(0, 160); if (!value) return;
+      var key = /^[a-z]{2,20}$/.test(r.key || '') ? r.key : '';
+      var label = String(r.label || SPEC_LABELS[key] || '').trim().slice(0, 60); if (!label) return;
+      if (key) { if (seen[key]) return; seen[key] = 1; }
+      var o = { label: label, value: value, by: r.by === 'maker' ? 'maker' : 'me' };
+      if (key) o.key = key;
+      var src = String(r.src || '').trim().slice(0, 500);
+      if (o.by === 'maker' && /^https?:\/\/[^\s]+$/i.test(src)) o.src = src;
+      out.push(o);
+    });
+    return out;
+  }
+  /* fetched: [{ key, label, value, src }]. Updates maker rows, adds new ones, never touches rows marked 'me'. */
+  function mergeSpecs(existing, fetched) {
+    var out = cleanSpecs(existing).map(function (r) { return Object.assign({}, r); });
+    (fetched || []).forEach(function (f) {
+      if (!f || !f.key || !String(f.value || '').trim()) return;
+      var cur = out.filter(function (r) { return r.key === f.key; })[0];
+      if (cur) { if (cur.by === 'me') return; cur.value = String(f.value); cur.by = 'maker'; if (f.src) cur.src = f.src; return; }
+      out.push({ key: f.key, label: f.label || SPEC_LABELS[f.key] || f.key, value: String(f.value), by: 'maker', src: f.src });
+    });
+    return cleanSpecs(out);
+  }
+  /* brand -> filament types -> products, straight from manufacturer-colors.json */
+  var MAKER_LABEL = { pla: 'PLA', petg: 'PETG', abs: 'ABS', asa: 'ASA', tpu: 'TPU', pacf: 'PA-CF' };
+  function makerBrand(maker, brandName) { return ((maker && maker.brands) || []).filter(function (b) { return nkey(b.brand) === nkey(brandName); })[0] || null; }
+  function makerTypes(maker, brandName) {
+    var mb = makerBrand(maker, brandName), seen = {}, out = [];
+    ((mb && mb.products) || []).forEach(function (p) { var pg = MAKER_PAGE[p.material]; if (pg && !seen[pg]) { seen[pg] = 1; out.push({ page: pg, label: p.material }); } });
+    return out;
+  }
+  function makerProductsFor(maker, brandName, page) {
+    var mb = makerBrand(maker, brandName); if (!mb) return [];
+    var counts = {};
+    mb.products.forEach(function (p) { var pg = MAKER_PAGE[p.material]; if (pg) { var k = pg + '|' + nkey(stripBrand(mb.brand, p.product)); counts[k] = (counts[k] || 0) + 1; } });
+    return mb.products.filter(function (p) { return MAKER_PAGE[p.material] === page; }).map(function (p) {
+      var short = stripBrand(mb.brand, p.product);
+      return { makerKey: makerKeyOf(mb.brand, p.material, p.product), name: counts[page + '|' + nkey(short)] > 1 ? p.product : short, variant: p.variant || 'Basic', url: p.source_url || '', material: p.material };
+    }).sort(function (a, b) { return a.variant === b.variant ? (a.name < b.name ? -1 : 1) : a.variant === 'Basic' ? -1 : b.variant === 'Basic' ? 1 : (a.variant.toLowerCase() < b.variant.toLowerCase() ? -1 : 1); });
   }
   var DEFAULT_BRANDS = [
     ['3D-Fuel', 'https://www.3dfuel.com'], ['Amolen', 'https://amolen.com'], ['Bambu Lab', 'https://bambulab.com'],
@@ -1166,6 +1221,8 @@
     ext: ext, colorKey: colorKey, scaled: scaled, hasDims: hasDims, fmtDims: fmtDims, isEmail: isEmail,
     printerActive: printerActive, runs: runs, fits: fits, inStock: inStock, findColor: findColor, hardwareIssues: hardwareIssues,
     colorGroups: colorGroups, publicMaterial: publicMaterial, hexOf: hexOf, NEUTRAL_HEX: NEUTRAL_HEX,
+    STANDARD_SPECS: STANDARD_SPECS, SPEC_LABELS: SPEC_LABELS, cleanSpecs: cleanSpecs, mergeSpecs: mergeSpecs, MAKER_LABEL: MAKER_LABEL,
+    makerBrand: makerBrand, makerTypes: makerTypes, makerProductsFor: makerProductsFor,
     SLICERS: SLICERS, parseCsv: parseCsv, profilesFromCsv: profilesFromCsv, profileRow: profileRow, productProfile: productProfile,
     autoLinkProfiles: autoLinkProfiles, profileCandidates: profileCandidates, profileSummary: profileSummary, cleanProduct: cleanProduct,
     mergeMakerProducts: mergeMakerProducts, makerIndex: makerIndex, makerKeyOf: makerKeyOf, itemName: itemName, addToEntry: addToEntry, entriesFor: entriesFor, newEntryId: newEntryId, stockTarget: stockTarget,

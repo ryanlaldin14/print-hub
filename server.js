@@ -14,6 +14,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const Core = require('./core.js');
+const Specs = require('./specs.js');
 const SEED = require('./seed.js');
 
 const PORT = parseInt(process.env.PORT, 10) || 8080;
@@ -22,7 +23,7 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = __dirname;   // flat layout: the site's files sit next to server.js
-const NEVER_SERVE = new Set(['server.js', 'package.json', 'package-lock.json', 'render.yaml', 'readme.md', 'deploy.md']);
+const NEVER_SERVE = new Set(['server.js', 'specs.js', 'package.json', 'package-lock.json', 'render.yaml', 'readme.md', 'deploy.md']);
 const MAX_UPLOAD = (parseInt(process.env.MAX_UPLOAD_MB, 10) || 100) * 1024 * 1024;
 const SESSION_MS = 12 * 3600 * 1000;
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
@@ -78,6 +79,7 @@ if (process.env.ADMIN_PASSWORD) {
   fs.writeFileSync(path.join(DATA_DIR, 'INITIAL_ADMIN_PASSWORD.txt'), generatedPassword + '\n', { mode: 0o600 });
 }
 
+let specsBusy = 0;
 let saveChain = Promise.resolve();
 function save() {
   const snapshot = JSON.stringify(db, null, 1);
@@ -448,6 +450,18 @@ async function api(req, res, url) {
     const linked = Core.autoLinkProfiles(db);
     await save();
     return send(res, 200, { ok: true, count: parsed.rows.length, skipped: parsed.skipped, linked, info: Core.profileSummary(db) });
+  }
+  if (p === '/api/admin/specs/fetch' && m === 'POST') {
+    // Reads the maker's page from THIS server. The address comes from the product (or one the admin typed); private addresses are refused.
+    const body = await readJson(req, 16 * 1024);
+    const prod = body && body.productId ? (db.products || []).find((x) => x.id === body.productId) : null;
+    const url = String((body && body.url) || (prod && prod.url) || '').trim();
+    if (specsBusy >= 3) return fail(res, 429, 'Still reading other pages. Try again in a moment.');
+    specsBusy++;
+    try {
+      const out = await Specs.fetchSpecs(url, { allowPrivate: process.env.ALLOW_PRIVATE_FETCH === '1' });
+      return send(res, 200, Object.assign({ ok: true, at: Date.now() }, out));
+    } finally { specsBusy--; }
   }
   if (p === '/api/admin/stock' && m === 'POST') {
     const b = await readJson(req, 2 * 1024 * 1024);
